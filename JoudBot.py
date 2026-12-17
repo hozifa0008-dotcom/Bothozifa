@@ -1,4 +1,4 @@
-"""Joud 2.0.0 — HARDENED BUILD (quality pass: offline tests, owner health screen, fixes).
+"""Joud 2.0.0 — HARDENED BUILD (quality pass: offline tests, group controls, fixes).
 Telegram group-management bot with independent private AI and ethical services.
 
 Runtime: Python 3.11+
@@ -20,8 +20,9 @@ Hardening environment variables (all optional except the session key; the bot st
   ARAKEL_SESSION_KEY  passphrase that encrypts the personal-account session files at rest. Without it the
                       personal-account feature stays off and nothing is written in clear text.
   ARAKEL_DOWNLOAD_MAX_MB, ARAKEL_DOWNLOAD_MAX_MINUTES, ARAKEL_DOWNLOAD_MAX_CONCURRENT,
-  ARAKEL_DOWNLOAD_DAILY_LIMIT  caps for the video-download service (defaults: transport limit,
-                      60 minutes, 2 concurrent jobs, 10 downloads per user per 24 hours).
+  ARAKEL_DOWNLOAD_DAILY_LIMIT  caps for the video-download service (defaults: 100 MB with a local
+                      Bot API or 49 MB with the standard API, 10 minutes, 3 concurrent jobs,
+                      10 downloads per user per 24 hours).
   ARAKEL_BACKUP_DIR, ARAKEL_BACKUP_INTERVAL_MINUTES, ARAKEL_BACKUP_KEEP  scheduled SQLite backups
                       (defaults: ./backups, every 360 minutes, keep 7 copies; 0 minutes turns them off).
 
@@ -54,7 +55,7 @@ Sections appear in this order and each starts with a "══" banner:
   PRIVATE CHAT: START, LANGUAGE, HELP · GROUP MODERATION COMMANDS · COMMUNITY, STATS AND GROUP SETTINGS ·
   NOTES, REPORTS AND ROLE MANAGEMENT · ADMIN PANEL, SETTINGS AND LOGS · NATURAL-LANGUAGE ADMIN ACTIONS ·
   AI PROVIDERS · PRIVATE AI CONVERSATION · PRIVATE SERVICES: PUBLISH, LOOKUP, DOWNLOAD · DOWNLOAD PIPELINE ·
-  PERSONAL TELEGRAM ACCOUNTS · GROUP CONTROL PANEL · UI KIT · OWNER HEALTH SCREEN · DATABASE BACKUPS ·
+  PERSONAL TELEGRAM ACCOUNTS · GROUP CONTROL PANEL · UI KIT · DATABASE BACKUPS ·
   GLOBAL HANDLER SAFETY NET · STARTUP.
 Offline tests: test_arakel_v199.py beside this file. They import this module with a dummy BOT_TOKEN and a
 temporary database, block sockets, and exercise the panel, member actions, roles, notes, download limits, the
@@ -155,6 +156,7 @@ PERSONAL_SESSION_KEY = os.getenv(PERSONAL_SESSION_KEY_ENV, "").strip()
 PERSONAL_SESSION_MIN_KEY_LENGTH = 16
 MAX_WARNINGS = 3
 MAX_MESSAGE_LENGTH = 4000
+BOT_VERSION = "2.0.0"
 PROJECT_OWNER_ID = 7579616633
 PROJECT_OWNER_USERNAME = "ix_ik"
 
@@ -746,15 +748,16 @@ def ensure_group(chat_id):
             _invalidate_group_setting_cache(chat_id)
 
 
+_GROUP_SETTING_KEYS = frozenset({
+    "welcome", "goodbye", "anti_links", "anti_badwords", "anti_repeat", "max_warnings",
+    "rules", "rules_enabled", "lock_photos", "lock_videos", "lock_documents", "lock_stickers",
+    "lock_voice", "lock_video_notes", "lock_animations", "lock_contacts", "lock_locations",
+    "lock_polls", "max_message_length", "welcome_text", "goodbye_text", "group_ai_enabled",
+})
+
+
 def setting(chat_id, key, default=None):
-    allowed = {
-        "welcome", "goodbye", "anti_links",
-        "anti_badwords", "anti_repeat", "max_warnings", "rules", "rules_enabled",
-         "lock_photos", "lock_videos", "lock_documents", "lock_stickers", "lock_voice",
-        "lock_video_notes", "lock_animations", "lock_contacts", "lock_locations",
-        "lock_polls", "max_message_length", "welcome_text", "goodbye_text", "group_ai_enabled"
-    }
-    if key not in allowed:
+    if key not in _GROUP_SETTING_KEYS:
         raise ValueError("Invalid setting")
     cache_key = (int(chat_id), key)
     now = time.monotonic()
@@ -776,37 +779,31 @@ def setting(chat_id, key, default=None):
     return value
 
 
-def set_setting(chat_id, key, value):
-    allowed = {
-        "welcome", "goodbye", "anti_links",
-        "anti_badwords", "anti_repeat", "max_warnings", "rules", "rules_enabled",
-         "lock_photos", "lock_videos", "lock_documents", "lock_stickers", "lock_voice",
-         "lock_video_notes", "lock_animations", "lock_contacts", "lock_locations",
-        "lock_polls", "max_message_length", "welcome_text", "goodbye_text",
-        "group_ai_enabled"
-    }
-    if key not in allowed:
+def set_setting(chat_id, key, value, *, audit=None):
+    """Apply a setting and its optional audit entry in one transaction."""
+    if key not in _GROUP_SETTING_KEYS:
         raise ValueError("Invalid setting")
     ensure_group(chat_id)
     with db() as conn:
-        conn.execute(
-            f"UPDATE group_settings SET {key}=? WHERE chat_id=?",
-            (value, chat_id),
-        )
+        conn.execute(f"UPDATE group_settings SET {key}=? WHERE chat_id=?", (value, chat_id))
+        if audit is not None:
+            actor_id, action, details = audit
+            _insert_action(conn, chat_id, actor_id, None, action, details)
     _invalidate_group_setting_cache(chat_id)
+
+
+def _insert_action(conn, chat_id, actor_id, target_id, action, details):
+    conn.execute(
+        """INSERT INTO mod_log
+           (chat_id, actor_id, target_id, action, details, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (chat_id, actor_id, target_id, action, details[:500], datetime.now(timezone.utc).isoformat()),
+    )
 
 
 def log_action(chat_id, actor_id, target_id, action, details=""):
     with db() as conn:
-        conn.execute(
-            """INSERT INTO mod_log
-               (chat_id, actor_id, target_id, action, details, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                chat_id, actor_id, target_id, action, details[:500],
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
+        _insert_action(conn, chat_id, actor_id, target_id, action, details)
 
 
 def get_warnings(chat_id, user_id):
@@ -992,9 +989,9 @@ def localize_legacy_reply(user_id, text):
 
     return LEGACY_EN.get(text, text)
 
-def send_reply(message, text, **kwargs):
+def send_reply(message, text, *, preserve_html=False, **kwargs):
     text = localize_legacy_reply(getattr(getattr(message, "from_user", None), "id", None), text)
-    payload = text[:MAX_MESSAGE_LENGTH]
+    payload = text if preserve_html else text[:MAX_MESSAGE_LENGTH]
     try:
         return bot.reply_to(message, payload, disable_web_page_preview=True, **kwargs)
     except ApiTelegramException as exc:
@@ -1007,11 +1004,22 @@ def send_reply(message, text, **kwargs):
         raise
 
 
+def _matches_private_rules_input(message, pending):
+    if not pending:
+        return False
+    text = (message.text or "").strip().casefold()
+    if re.fullmatch(r"/cancel(?:@\w+)?|إلغاء|الغاء|cancel", text):
+        return True
+    reply_id = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+    return reply_id == pending[2]
+
+
 @bot.message_handler(
     content_types=["text"],
     func=lambda m: bool(m.chat and m.from_user and (
         (is_group(m.chat) and (m.chat.id, m.from_user.id) in globals().get("_PENDING_RULE_EDITS", {})) or
-        (m.chat.type == "private" and m.from_user.id in globals().get("_PENDING_PRIVATE_RULE_EDITS", {}))
+        (m.chat.type == "private" and _matches_private_rules_input(
+            m, globals().get("_PENDING_PRIVATE_RULE_EDITS", {}).get(m.from_user.id)))
     )),
 )
 def pending_rules_text_handler(message):
@@ -1019,54 +1027,56 @@ def pending_rules_text_handler(message):
     pending_lock = globals().get("_PENDING_RULE_EDITS_LOCK")
     if pending_lock is None:
         return
-    if is_group(message.chat):
-        key = (message.chat.id, message.from_user.id)
-        with pending_lock:
-            expires = pending_map.pop(key, None)
-        target_chat_id = key[0]
-    else:
-        private_pending = globals().get("_PENDING_PRIVATE_RULE_EDITS", {})
-        with pending_lock:
-            pending = private_pending.pop(message.from_user.id, None)
-        if not pending:
+    uid = message.from_user.id
+    content = (message.text or "").strip()
+    private = message.chat.type == "private"
+
+    def reply(ar, en):
+        send_reply(message, localized(uid, ar, en))
+
+    with pending_lock:
+        if private:
+            private_pending = globals().get("_PENDING_PRIVATE_RULE_EDITS", {})
+            pending = private_pending.get(uid)
+            if not _matches_private_rules_input(message, pending):
+                return
+            target_chat_id, expires, _prompt_id = private_pending.pop(uid)
+        elif is_group(message.chat):
+            target_chat_id = message.chat.id
+            expires = pending_map.pop((target_chat_id, uid), None)
+        else:
             return
-        target_chat_id, expires = pending
-    if not expires:
+    if expires is None:
         return
-    if message.chat.type == "private" and not can_manage_group_from_private(message.from_user.id, target_chat_id):
-        send_reply(message, "لم تعد تملك صلاحية إدارة هذه المجموعة؛ لم يتم تعديل القوانين.")
+    if re.fullmatch(r"/cancel(?:@\w+)?|إلغاء|الغاء|cancel", content.casefold()):
+        reply("تم إلغاء تعديل القوانين.", "Rules editing cancelled.")
         return
     if time.monotonic() > expires:
-        send_reply(message, "انتهت مهلة تعديل القوانين. افتح صفحة القوانين واضغط تعديل مرة أخرى.")
-        return
-    # A user may be demoted after opening the editor but before submitting the rules.
-    # Re-check live group permissions at the point of mutation (not only at button click).
-    if is_group(message.chat) and not admin_only(message, minimum_role="admin"):
-        return
-    content = (message.text or "").strip()
-    if content.casefold() in {"/cancel", "الغاء", "إلغاء", "cancel"}:
-        send_reply(message, "تم إلغاء تعديل القوانين.")
+        reply("انتهت مهلة تعديل القوانين. افتح صفحة القوانين واضغط تعديل مرة أخرى.",
+              "Rules editing expired. Open the Rules page and tap Edit rules again.")
         return
     if content.startswith("/"):
-        send_reply(message, "أُلغِي وضع تعديل القوانين. أرسل الأمر الذي تريد تنفيذه مرة أخرى.")
+        reply("أُلغِي وضع تعديل القوانين. أرسل الأمر الذي تريد تنفيذه مرة أخرى.",
+              "Rules editing was cancelled. Send the command again to use it.")
         return
     if not content:
-        send_reply(message, "نص القوانين فارغ؛ لم يتم تغيير القوانين.")
+        reply("نص القوانين فارغ؛ لم يتم تغيير القوانين.", "Rules were not changed: the text was empty.")
         return
-    if len(content) > 3000:
-        send_reply(message, "القوانين أطول من الحد المسموح (3000 حرف)؛ لم يتم حفظها.")
+    if _telegram_utf16_units(content) > _RULES_MAX_UNITS:
+        reply("لم يتم الحفظ. اختصر القوانين إلى 3000 حرف أو أقل وافتح التعديل من جديد.",
+              "Rules were not saved. Shorten them to 3000 characters or fewer and reopen the editor.")
         return
-    if message.chat.type == "private":
-        if not can_manage_group_from_private(message.from_user.id, target_chat_id):
-            send_reply(message, "تعذر التحقق من صلاحية الإدارة؛ لم يتم حفظ القوانين.")
+    if private:
+        if not can_manage_group_from_private(uid, target_chat_id):
+            reply("لم تعد تملك صلاحية إدارة هذه المجموعة؛ لم يتم تعديل القوانين.",
+                  "You no longer have access to manage this group. Its rules were not changed.")
             return
     elif not admin_only(message, minimum_role="admin"):
         return
-    set_setting(target_chat_id, "rules", content)
-    log_action(target_chat_id, message.from_user.id, None, "تعديل القوانين من لوحة التحكم", "تم حفظ نص القوانين")
-    send_reply(message, localized(message.from_user.id,
-        "✅ تم حفظ القوانين. يمكنك عرضها من زر القوانين أو باستخدام /rules.",
-        "✅ Rules saved. You can view them from the Rules button or with /rules."))
+    set_setting(target_chat_id, "rules", content,
+                audit=(uid, "تعديل القوانين من لوحة التحكم", "تم حفظ نص القوانين"))
+    reply("✅ تم حفظ القوانين. يمكنك عرضها من زر القوانين أو باستخدام /rules داخل المجموعة.",
+          "✅ Rules saved. You can view them from the Rules button or with /rules inside the group.")
 
 
 # A button can ask for one line of text (a note) without the user learning a
@@ -2976,12 +2986,17 @@ def set_rules(message):
         if not can_manage_group_from_private(message.from_user.id, target_chat):
             send_reply(message, "لا تملك صلاحية إدارة هذه المجموعة، أو أن البوت ليس مشرفًا فيها.")
             return
-        rules_text = parts[2].strip()[:3000]
+        rules_text = parts[2].strip()
         if not rules_text:
             send_reply(message, "نص القوانين فارغ؛ لم يتم التغيير.")
             return
-        set_setting(target_chat, "rules", rules_text)
-        log_action(target_chat, message.from_user.id, None, "تعديل القوانين من الخاص", "تم حفظ نص القوانين")
+        if _telegram_utf16_units(rules_text) > _RULES_MAX_UNITS:
+            send_reply(message, localized(message.from_user.id,
+                "لم يتم الحفظ. اختصر القوانين إلى 3000 حرف أو أقل.",
+                "Rules were not saved. Shorten them to 3000 characters or fewer."))
+            return
+        set_setting(target_chat, "rules", rules_text,
+                    audit=(message.from_user.id, "تعديل القوانين من الخاص", "تم حفظ نص القوانين"))
         send_reply(message, "✅ تم تحديث قوانين المجموعة بنجاح.")
         return
     if not admin_only(message, minimum_role="admin"):
@@ -2997,16 +3012,27 @@ def set_rules(message):
     if not rules_text:
         send_reply(message, "اكتب القوانين بعد الأمر، مثال:\n/setrules 1- الاحترام\n2- ممنوع الإعلانات")
         return
-    rules_text = rules_text[:3000]
-    set_setting(message.chat.id, "rules", rules_text)
-    log_action(message.chat.id, message.from_user.id, None, "تعديل القوانين", "تم حفظ نص القوانين")
+    if _telegram_utf16_units(rules_text) > _RULES_MAX_UNITS:
+        send_reply(message, localized(message.from_user.id,
+            "لم يتم الحفظ. اختصر القوانين إلى 3000 حرف أو أقل.",
+            "Rules were not saved. Shorten them to 3000 characters or fewer."))
+        return
+    set_setting(message.chat.id, "rules", rules_text,
+                audit=(message.from_user.id, "تعديل القوانين", "تم حفظ نص القوانين"))
     send_reply(message, "✅ تم حفظ القوانين. استخدم /rules لعرضها.")
 
 
 @bot.message_handler(regexp=r"(?i)^/rules(?:@\w+)?(?:\s|$).*")
 def show_rules(message):
+    if not is_group(message.chat):
+        send_reply(message, localized(message.from_user.id,
+            "استخدم /rules داخل المجموعة، أو افتح /groups لإدارة قوانين مجموعاتك من الخاص.",
+            "Use /rules inside the group or open /groups to manage your group rules privately."))
+        return
     if not setting(message.chat.id, "rules_enabled", 1):
-        send_reply(message, "تم إيقاف عرض القوانين بقرار من إدارة المجموعة.")
+        send_reply(message, localized(message.from_user.id,
+            "تم إيقاف عرض القوانين بقرار من إدارة المجموعة.",
+            "Group admins have turned off rule display."))
         return
     rules_text = setting(message.chat.id, "rules", "")
 
@@ -3017,7 +3043,8 @@ def show_rules(message):
     }
     if not normalized or normalized in placeholders:
         rules_text = DEFAULT_GROUP_RULES
-    send_reply(message, ui_card("📜 قوانين المجموعة", [esc(rules_text)]))
+    send_reply(message, ui_card("📜 قوانين المجموعة", [esc(_rules_display_text(rules_text))]),
+               preserve_html=True)
 
 
 DEFAULT_GROUP_RULES = (
@@ -3148,20 +3175,37 @@ def new_members(message):
     existing_rules = re.sub(r"\s+", " ", setting(message.chat.id, "rules", "") or "").strip()
     if existing_rules in {"", "يرجى احترام قوانين المجموعة", "يرجى احترام قوانين المجموعة."}:
         set_setting(message.chat.id, "rules", DEFAULT_GROUP_RULES)
+    welcome_lines = []
+    welcome_units = 0
+    welcome_language = None
+    rules_enabled = setting(message.chat.id, "rules_enabled", 1)
+
+    def flush_welcomes():
+        nonlocal welcome_units
+        if not welcome_lines:
+            return
+        markup = None
+        if rules_enabled:
+            markup = types.InlineKeyboardMarkup(row_width=1)
+            markup.add(_btn("Group rules 📜" if welcome_language == "en" else "قوانين المجموعة 📜",
+                            callback_data="addedrules:" + str(message.chat.id)))
+        bot.send_message(message.chat.id, "\n\n".join(welcome_lines), reply_markup=markup)
+        welcome_lines.clear()
+        welcome_units = 0
+
     for member in message.new_chat_members:
         if member.id == me_id:
+            flush_welcomes()
             en = user_language(message.from_user.id) == "en" if message.from_user else False
-            intro = ("<b>◈ Joud</b>\n\n"
-                     + ("Joud has joined the group. Promote it to administrator and grant the permissions required for the protection and moderation features."
-                        if en else
-                        "تمت إضافة جود إلى المجموعة بنجاح. يُرجى ترقيته إلى مشرف ومنحه الصلاحيات اللازمة لتشغيل أدوات الحماية والإدارة."))
-            bot.send_message(message.chat.id, intro, disable_web_page_preview=True)
+            intro = ("Joud has joined the group. Promote it to administrator and grant the permissions required for the protection and moderation features."
+                     if en else
+                     "تمت إضافة جود إلى المجموعة بنجاح. يُرجى ترقيته إلى مشرف ومنحه الصلاحيات اللازمة لتشغيل أدوات الحماية والإدارة.")
             control_text = (
                 "<b>Group settings</b>\nYou can manage this group here or open a private menu. Choose your preferred method below."
                 if en else
                 "<b>إعدادات جود</b>\nيمكنك إدارة حماية المجموعة من هنا، أو فتح لوحة التحكم في المحادثة الخاصة.\nاختر الطريقة المناسبة لك."
             )
-            bot.send_message(message.chat.id, control_text,
+            bot.send_message(message.chat.id, ui_card("◈ Joud" if en else "◈ جود", [intro], control_text),
                              reply_markup=_bot_added_welcome_markup(message.chat.id, message.from_user.id if message.from_user else None),
                              disable_web_page_preview=True)
             try:
@@ -3185,12 +3229,16 @@ def new_members(message):
             template = "مرحبًا {name}، نرحب بانضمامك إلى المجموعة. 🌷"
             set_setting(message.chat.id, "welcome_text", template)
         text_value = esc(template).replace("{name}", user_link(member)).replace("{id}", str(member.id))
-        welcome_markup = None
-        if setting(message.chat.id, "rules_enabled", 1):
-            welcome_markup = types.InlineKeyboardMarkup(row_width=1)
-            welcome_markup.add(_btn("قوانين المجموعة 📜" if user_language(member.id) != "en" else "Group rules 📜",
-                                    callback_data="addedrules:" + str(message.chat.id)))
-        bot.send_message(message.chat.id, text_value, reply_markup=welcome_markup)
+        # Batch only messages from this Telegram join event. Keep the original
+        # per-member text and separate buttons when their languages differ.
+        language = user_language(member.id) if rules_enabled else None
+        units = _telegram_utf16_units(text_value)
+        if welcome_lines and (language != welcome_language or welcome_units + 2 + units > 4000):
+            flush_welcomes()
+        welcome_language = language
+        welcome_units += (2 if welcome_lines else 0) + units
+        welcome_lines.append(text_value)
+    flush_welcomes()
 
 
 @bot.message_handler(content_types=["left_chat_member"])
@@ -5751,12 +5799,19 @@ SERVICE_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 # yt-dlp/ffmpeg job, and the bot still starts with none of these set. The size
 # ceiling can be lowered but never raised past what the active Telegram API carries.
 TELEGRAM_UPLOAD_MAX_MB = 1900 if TELEGRAM_LOCAL_API_ENABLED else 49
-DOWNLOAD_MAX_MB = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_MB", TELEGRAM_UPLOAD_MAX_MB, 1, TELEGRAM_UPLOAD_MAX_MB)
+
+
+def _download_size_limits(transport_max_mb):
+    requested = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_MB", 100, 1, 1900)
+    return requested, min(requested, transport_max_mb)
+
+
+DOWNLOAD_REQUESTED_MAX_MB, DOWNLOAD_MAX_MB = _download_size_limits(TELEGRAM_UPLOAD_MAX_MB)
 DOWNLOAD_MAX_BYTES = DOWNLOAD_MAX_MB * 1024 * 1024
 DOWNLOAD_MAX_LABEL = "%s ميجابايت" % DOWNLOAD_MAX_MB
-DOWNLOAD_MAX_MINUTES = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_MINUTES", 60, 1, 600)
+DOWNLOAD_MAX_MINUTES = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_MINUTES", 10, 1, 600)
 DOWNLOAD_MAX_SECONDS = DOWNLOAD_MAX_MINUTES * 60
-DOWNLOAD_MAX_CONCURRENT = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_CONCURRENT", 2, 1, 8)
+DOWNLOAD_MAX_CONCURRENT = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_CONCURRENT", 3, 1, 8)
 DOWNLOAD_DAILY_LIMIT = _bounded_int_env("ARAKEL_DOWNLOAD_DAILY_LIMIT", 10, 1, 500)
 DOWNLOAD_QUOTA_WINDOW_SECONDS = 24 * 3600
 SERVICES_BOT_NAME_AR = "Joud | خدمات أخلاقية"
@@ -5790,8 +5845,6 @@ def portal_home_markup(user_id):
         ai_label = (("Private AI: Enabled" if ai_enabled else "Private AI: Disabled") if en else
                     ("الذكاء الاصطناعي الخاص: مفعّل" if ai_enabled else "الذكاء الاصطناعي الخاص: متوقف"))
     kb.add(_btn(ai_label, callback_data="privateai:toggle"))
-    if _is_project_owner_id(user_id):
-        kb.add(_btn("🩺 Bot health" if en else "🩺 صحة البوت", callback_data="portal:health"))
     return kb
 
 
@@ -5846,10 +5899,16 @@ def _download_service_markup(user_id):
 
 
 def _service_edit(call, text_value, markup=None):
-    """Edit the active service screen without spawning duplicate menu messages."""
+    """Edit the active service screen without spawning duplicate messages."""
+    message = getattr(call, "message", None)
+    is_photo = getattr(message, "content_type", "") == "photo"
     try:
-        bot.edit_message_text(text_value, call.message.chat.id, call.message.message_id,
-                              reply_markup=markup, disable_web_page_preview=True)
+        if is_photo:
+            bot.edit_message_caption(text_value, message.chat.id, message.message_id,
+                                     reply_markup=markup)
+        else:
+            bot.edit_message_text(text_value, message.chat.id, message.message_id,
+                                  reply_markup=markup, disable_web_page_preview=True)
         return True
     except Exception as exc:
         if "message is not modified" in str(exc).lower():
@@ -5860,6 +5919,108 @@ def _service_edit(call, text_value, markup=None):
         except Exception:
             pass
         return False
+
+
+
+def _personal_link_cancel_markup(user_id):
+    en = user_language(user_id) == "en"
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(_btn("Cancel linking" if en else "إلغاء الربط", callback_data="pub:link_cancel"))
+    return kb
+
+
+def _personal_link_qr_markup(user_id, qr_url):
+    en = user_language(user_id) == "en"
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("Open Telegram to approve" if en else "فتح Telegram للموافقة",
+                                      url=qr_url))
+    kb.add(_btn("Cancel linking" if en else "إلغاء الربط", callback_data="pub:link_cancel"))
+    return kb
+
+
+def _personal_link_edit_anchor(chat_id, message_id, text_value, markup=None, is_media=False, media=None):
+    if chat_id is None or message_id is None:
+        return False
+    try:
+        if media is not None:
+            bot.edit_message_media(media=media, chat_id=chat_id, message_id=message_id,
+                                   reply_markup=markup)
+        elif is_media:
+            bot.edit_message_caption(text_value, chat_id, message_id, reply_markup=markup)
+        else:
+            bot.edit_message_text(text_value, chat_id, message_id, reply_markup=markup,
+                                  disable_web_page_preview=True)
+        return True
+    except Exception as exc:
+        if "message is not modified" in str(exc).lower():
+            return True
+        logger.debug("Could not update personal-link message (%s)", type(exc).__name__)
+        return False
+
+
+def _personal_link_update_record(record, text_value, markup=None, media=None, fallback_chat_id=None):
+    if not record:
+        if fallback_chat_id is not None:
+            try:
+                bot.send_message(fallback_chat_id, text_value, reply_markup=markup)
+                return True
+            except Exception:
+                logger.exception("Could not send personal-link status")
+        return False
+    chat_id = record.get("ui_chat_id", fallback_chat_id)
+    message_id = record.get("ui_message_id")
+    if chat_id is None or message_id is None:
+        if fallback_chat_id is not None:
+            try:
+                bot.send_message(fallback_chat_id, text_value, reply_markup=markup)
+                return True
+            except Exception:
+                logger.exception("Could not send personal-link status")
+        return False
+    if media is not None and not record.get("ui_is_media"):
+        try:
+            sent = bot.send_photo(chat_id, media.media, caption=media.caption,
+                                  reply_markup=markup)
+            old_message_id = message_id
+            record["ui_message_id"] = int(sent.message_id)
+            record["ui_is_media"] = True
+            try:
+                bot.delete_message(chat_id, old_message_id)
+            except Exception:
+                logger.warning("Could not remove the pre-QR status message for user %s", record.get("user_id"))
+            try:
+                state = _get_extra_service_state(record.get("user_id")) if record.get("user_id") else None
+                if state and state.get("action") == "publish_auth_qr":
+                    _set_extra_service_state(record["user_id"], "publish_auth_qr", {
+                        "link_chat_id": chat_id, "link_message_id": int(sent.message_id),
+                    })
+            except Exception:
+                logger.debug("Could not refresh the QR message reference", exc_info=True)
+            return True
+        except Exception as exc:
+            logger.debug("Could not create QR photo message (%s)", type(exc).__name__)
+            return False
+    updated = _personal_link_edit_anchor(chat_id, message_id, text_value, markup,
+                                         is_media=bool(record.get("ui_is_media")), media=media)
+    return updated
+
+
+def _personal_link_update_state(user_id, payload, text_value, markup=None, record=None):
+    payload = payload or {}
+    record = record or _personal_record(user_id)
+    chat_id = payload.get("link_chat_id")
+    message_id = payload.get("link_message_id")
+    if record and record.get("ui_message_id") == message_id and record.get("ui_chat_id") == chat_id:
+        return _personal_link_update_record(record, text_value, markup)
+    if chat_id is not None and message_id is not None:
+        return _personal_link_edit_anchor(chat_id, message_id, text_value, markup)
+    if chat_id is not None:
+        try:
+            bot.send_message(chat_id, text_value, reply_markup=markup)
+            return True
+        except Exception:
+            logger.exception("Could not send personal-link status")
+    return False
 
 
 _DHIKR_WAIT_LINES = (
@@ -6809,11 +6970,9 @@ def _personal_phone_expire(user_id, expected_record):
         current = _PERSONAL_CLIENTS.get(uid)
         if current is not expected_record or not current.get("auth_pending"):
             return
-    try:
-        bot.send_message(uid, "انتهت مهلة ربط الهاتف. ابدأ العملية من جديد من مركز النشر.",
-                         reply_markup=_publish_menu_markup(uid))
-    except Exception:
-        pass
+    _personal_link_update_record(expected_record,
+                                 "انتهت مهلة ربط الهاتف. ابدأ العملية من جديد من مركز النشر.",
+                                 _publish_menu_markup(uid), fallback_chat_id=uid)
     _personal_phone_cancel(uid)
     try:
         clear_extra_service_state(uid)
@@ -6849,8 +7008,9 @@ def _personal_phone_thread_main(user_id, phone_number, notify_chat_id=None):
             with _PERSONAL_CLIENT_LOCK:
                 _PERSONAL_CLIENTS[uid] = record
             _personal_session_lock_permissions(base)
-            if notify_chat_id:
-                bot.send_message(notify_chat_id, "حسابك متصل بالفعل ✅", reply_markup=_publish_menu_markup(uid))
+            _personal_link_update_record(record, "حسابك متصل بالفعل ✅", _publish_menu_markup(uid),
+                                         fallback_chat_id=notify_chat_id)
+            clear_extra_service_state(uid)
         else:
             sent = loop.run_until_complete(client.send_code_request(phone_number))
             if cancel_event.is_set():
@@ -6865,26 +7025,23 @@ def _personal_phone_thread_main(user_id, phone_number, notify_chat_id=None):
             expiry_timer.daemon = True
             record["expiry_timer"] = expiry_timer
             expiry_timer.start()
-            if notify_chat_id:
-                bot.send_message(
-                    notify_chat_id,
-                    "أدخل رمز تسجيل الدخول الذي وصلك من Telegram هنا لإكمال الربط.\n"
-                    "لا ترسله إلى أي شخص أو حساب آخر. تنتهي صلاحية هذه الخطوة خلال 10 دقائق.\n"
-                    "للإلغاء أرسل /cancel.",
-                    reply_markup=types.ReplyKeyboardRemove(),
-                )
+            _personal_link_update_record(
+                record,
+                "أدخل رمز تسجيل الدخول الذي وصلك من Telegram هنا لإكمال الربط.\n"
+                "لا ترسله إلى أي شخص أو حساب آخر. تنتهي صلاحية هذه الخطوة خلال 10 دقائق.\n"
+                "للإلغاء أرسل /cancel.",
+                _personal_link_cancel_markup(uid), fallback_chat_id=notify_chat_id,
+            )
         loop.run_forever()
     except Exception as exc:
         record["error"] = str(exc)[:220] if isinstance(exc, RuntimeError) else "تعذر بدء تسجيل الدخول برقم الهاتف (%s)." % type(exc).__name__
         record["ready"] = False
         record["auth_pending"] = False
         logger.warning("Personal phone authorization failed for user %s (%s)", uid, type(exc).__name__)
-        if notify_chat_id:
-            try:
-                bot.send_message(notify_chat_id, "تعذر بدء ربط الهاتف: " + esc(record["error"]),
-                                 reply_markup=_publish_menu_markup(uid))
-            except Exception:
-                logger.exception("Could not report phone-link failure")
+        if not cancel_event.is_set():
+            _personal_link_update_record(record, "تعذر بدء ربط الهاتف: " + esc(record["error"]),
+                                         _publish_menu_markup(uid), fallback_chat_id=notify_chat_id)
+            clear_extra_service_state(uid)
     finally:
         if client is not None:
             try:
@@ -6914,7 +7071,7 @@ def _personal_phone_thread_main(user_id, phone_number, notify_chat_id=None):
                 current.pop("phone_code_hash", None)
 
 
-def _begin_personal_phone_link(user_id, phone_number, chat_id=None):
+def _begin_personal_phone_link(user_id, phone_number, chat_id=None, message_id=None):
     if not (TELEGRAM_API_ID and TELEGRAM_API_HASH):
         raise RuntimeError("إعدادات Telegram API غير مكتملة في الاستضافة؛ أضف API_ID وAPI_HASH مرة واحدة للمشروع.")
     if not re.fullmatch(r"[0-9]+", str(TELEGRAM_API_ID)):
@@ -6933,7 +7090,10 @@ def _begin_personal_phone_link(user_id, phone_number, chat_id=None):
         if thread is not None and thread.is_alive():
             raise RuntimeError("توجد عملية ربط جارية بالفعل. أكملها أو أرسل /cancel أولًا.")
         record = {"loop": None, "client": None, "thread": None, "ready": False,
-                  "auth_pending": False, "error": "", "cancel_event": threading.Event()}
+                  "auth_pending": False, "error": "", "cancel_event": threading.Event(),
+                  "ui_chat_id": int(chat_id) if chat_id is not None else None,
+                  "ui_message_id": int(message_id) if message_id is not None else None,
+                  "ui_is_media": False, "user_id": uid}
         thread = threading.Thread(target=_personal_phone_thread_main,
                                   args=(uid, phone_number, int(chat_id or uid)),
                                   name="arakel-personal-phone-%s" % uid, daemon=True)
@@ -7109,13 +7269,16 @@ def _personal_qr_thread_main(user_id, notify_chat_id=None):
                     try:
                         qr_markup = types.InlineKeyboardMarkup()
                         qr_markup.add(types.InlineKeyboardButton("فتح Telegram للموافقة", url=qr.url))
-                        bot.send_photo(
-                            notify_chat_id, stream,
-                            caption=("افتح Telegram للموافقة على تسجيل الدخول أو امسح رمز QR من: الإعدادات ← الأجهزة ← ربط جهاز. "
-                                     "لا تشارك الرمز مع أي شخص. سيُحدّث تلقائيًا عند انتهاء صلاحيته. "
-                                     "بعد الربط ستُحفظ جلسة حسابك على خادم الاستضافة مشفّرة بمفتاح لا يوجد إلا في متغيرات البيئة."),
-                            reply_markup=qr_markup,
-                        )
+                        caption = ("افتح Telegram للموافقة على تسجيل الدخول أو امسح رمز QR من: الإعدادات ← الأجهزة ← ربط جهاز. "
+                                   "لا تشارك الرمز مع أي شخص. سيُحدّث تلقائيًا عند انتهاء صلاحيته. "
+                                   "بعد الربط ستُحفظ جلسة حسابك على خادم الاستضافة مشفّرة بمفتاح لا يوجد إلا في متغيرات البيئة.")
+                        if record.get("ui_message_id") is not None:
+                            media = types.InputMediaPhoto(stream, caption=caption)
+                            if not _personal_link_update_record(record, caption, _personal_link_qr_markup(uid, qr.url),
+                                                                media=media, fallback_chat_id=notify_chat_id):
+                                raise RuntimeError("تعذر تحديث رمز الربط. حاول مجددًا من مركز النشر.")
+                        else:
+                            bot.send_photo(notify_chat_id, stream, caption=caption, reply_markup=qr_markup)
                     except Exception:
                         logger.exception("Could not deliver Telegram QR login to user %s", uid)
                         raise RuntimeError("تعذر إرسال رمز الربط. افتح محادثة البوت واضغط /start ثم حاول مجددًا.")
@@ -7172,21 +7335,20 @@ def _personal_qr_thread_main(user_id, notify_chat_id=None):
         with _PERSONAL_CLIENT_LOCK:
             _PERSONAL_CLIENTS[uid] = record
         _personal_session_lock_permissions(base)
-        if notify_chat_id:
-            bot.send_message(notify_chat_id, "تم ربط حساب تيليجرام الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
-                             reply_markup=_publish_menu_markup(uid))
+        _personal_link_update_record(record,
+                                     "تم ربط حساب تيليجرام الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
+                                     _publish_menu_markup(uid), fallback_chat_id=notify_chat_id)
+        clear_extra_service_state(uid)
         logger.info("Personal Telegram session connected for user %s", uid)
         loop.run_forever()
     except Exception as exc:
         record["error"] = str(exc)[:240] if isinstance(exc, RuntimeError) else "تعذر تشغيل جلسة تيليجرام (%s)." % type(exc).__name__
         record["ready"] = False
         logger.exception("Personal Telegram session failed for user %s", uid)
-        if notify_chat_id:
-            try:
-                bot.send_message(notify_chat_id, "تعذر إكمال ربط الحساب: " + esc(record["error"]),
-                                 reply_markup=_publish_menu_markup(uid))
-            except Exception:
-                logger.exception("Could not report personal account linking failure")
+        if not cancel_event.is_set():
+            _personal_link_update_record(record, "تعذر إكمال ربط الحساب: " + esc(record["error"]),
+                                         _publish_menu_markup(uid), fallback_chat_id=notify_chat_id)
+            clear_extra_service_state(uid)
     finally:
         _personal_link_wait_stop(uid)
         if client is not None:
@@ -7217,7 +7379,7 @@ def _personal_qr_thread_main(user_id, notify_chat_id=None):
                     current["error"] = "انقطع اتصال الحساب الشخصي. أعد تشغيل الربط إذا استمر العطل."
 
 
-def _begin_personal_qr_link(user_id, chat_id=None):
+def _begin_personal_qr_link(user_id, chat_id=None, message_id=None):
     if not (TELEGRAM_API_ID and TELEGRAM_API_HASH):
         raise RuntimeError("إعدادات Telegram API غير مكتملة في الاستضافة؛ أضف API_ID وAPI_HASH مرة واحدة للمشروع.")
     if not re.fullmatch(r"[0-9]+", str(TELEGRAM_API_ID)):
@@ -7232,7 +7394,10 @@ def _begin_personal_qr_link(user_id, chat_id=None):
         thread = record.get("thread")
         if thread is not None and thread.is_alive():
             raise RuntimeError("عملية الربط جارية بالفعل؛ انتظر رمز QR أو انتهِ من مسحه.")
-        record = {"loop": None, "client": None, "thread": None, "ready": False, "error": "", "cancel_event": threading.Event()}
+        record = {"loop": None, "client": None, "thread": None, "ready": False, "error": "",
+                  "cancel_event": threading.Event(), "ui_chat_id": int(chat_id) if chat_id is not None else None,
+                  "ui_message_id": int(message_id) if message_id is not None else None,
+                  "ui_is_media": False, "user_id": uid}
         thread = threading.Thread(target=_personal_qr_thread_main, args=(uid, int(chat_id or uid)),
                                   name="arakel-personal-%s" % uid, daemon=True)
         record["thread"] = thread
@@ -9203,13 +9368,20 @@ def _arabic_unit(count, one, two, few, many):
     return many
 
 
-def _download_limits_summary():
+def _download_limits_summary(en=False):
+    if en:
+        return (f"Up to {DOWNLOAD_MAX_MB} MB and {DOWNLOAD_MAX_MINUTES} min per file. "
+                f"{DOWNLOAD_MAX_CONCURRENT} simultaneous downloads total; "
+                f"{DOWNLOAD_DAILY_LIMIT} per member every 24 hours.")
     minutes = "%s %s" % (DOWNLOAD_MAX_MINUTES, _arabic_unit(
         DOWNLOAD_MAX_MINUTES, "دقيقة", "دقيقتان", "دقائق", "دقيقة"))
     downloads = "%s %s" % (DOWNLOAD_DAILY_LIMIT, _arabic_unit(
         DOWNLOAD_DAILY_LIMIT, "تنزيل", "تنزيلان", "تنزيلات", "تنزيلًا"))
-    return ("الحد الأقصى للملف %s، والمدة %s، ولكل مستخدم %s كل 24 ساعة."
-            % (DOWNLOAD_MAX_LABEL, minutes, downloads))
+    concurrent = "%s %s" % (DOWNLOAD_MAX_CONCURRENT, _arabic_unit(
+        DOWNLOAD_MAX_CONCURRENT, "تنزيل", "تنزيلان", "تنزيلات", "تنزيلًا"))
+    return ("الحد الأقصى للملف %s، والمدة %s. الحد لكل عضو %s كل 24 ساعة، "
+            "وحد التنزيل في نفس الوقت للبوت كله: %s."
+            % (DOWNLOAD_MAX_LABEL, minutes, downloads, concurrent))
 
 
 def _download_enforce_duration(info):
@@ -9305,7 +9477,7 @@ def _download_worker_guarded(chat_id, user_id, url, wait_state=None):
         if not delivered:
             # A job that produced no file does not use up the member's daily quota.
             _download_quota_refund(user_id)
-        _stop_dhikr_wait(wait_state)
+        _stop_dhikr_wait(wait_state, update_message=not delivered)
         with _DOWNLOAD_WORK_LOCK:
             _DOWNLOAD_ACTIVE_USERS.discard(int(user_id))
 
@@ -9434,6 +9606,49 @@ def _probe_video_file(path):
             "has_audio": any(x.get("codec_type") == "audio" for x in streams or [])}
 
 
+def _finish_video_card(chat_id, user_id, status_message_id, file_path, caption,
+                       fallback_notice, as_video=True):
+    """Replace the temporary status with the finished media and its buttons."""
+    markup = _service_nav_markup(user_id, "svc:home")
+    with open(file_path, "rb") as stream:
+        if status_message_id is not None:
+            if as_video:
+                media = types.InputMediaVideo(stream, caption=caption, parse_mode="HTML",
+                                              supports_streaming=True)
+            else:
+                media = types.InputMediaDocument(stream, caption=caption, parse_mode="HTML")
+            try:
+                edited = bot.edit_message_media(media, chat_id, status_message_id, reply_markup=markup)
+                if edited:
+                    return
+            except ApiTelegramException as exc:
+                if exc.error_code not in (400, 404):
+                    raise  # Do not resend an upload whose outcome is unknown.
+            stream.seek(0)
+        if as_video:
+            try:
+                sent = bot.send_video(chat_id, stream, caption=caption, supports_streaming=True,
+                                      reply_markup=markup)
+            except ApiTelegramException:
+                stream.seek(0)
+                sent = bot.send_document(chat_id, stream, caption=caption, reply_markup=markup)
+        else:
+            sent = bot.send_document(chat_id, stream, caption=caption, reply_markup=markup)
+    if not sent:
+        raise RuntimeError("تعذّر تأكيد إرسال الفيديو.")
+    if status_message_id is None:
+        return
+    try:
+        if bot.delete_message(chat_id, status_message_id):
+            return
+    except Exception:
+        logger.debug("Could not remove the temporary video status", exc_info=True)
+    try:
+        bot.edit_message_text(fallback_notice, chat_id, status_message_id, reply_markup=markup)
+    except Exception:
+        logger.debug("Could not close the temporary video status", exc_info=True)
+
+
 def _video_enhancement_worker(chat_id, user_id, file_id, file_size, file_name, status_message_id):
     """Enhance a user-supplied video in a private temp directory and preserve the source."""
     temp_dir = None
@@ -9507,20 +9722,8 @@ def _video_enhancement_worker(chat_id, user_id, file_id, file_size, file_name, s
             f"{output_meta['width']}×{output_meta['height']}\n"
             + upscale_note
         )
-        with open(output_path, "rb") as stream:
-            try:
-                bot.send_video(chat_id, stream, caption=caption, supports_streaming=True,
-                               reply_markup=_service_nav_markup(user_id, "svc:home"))
-            except ApiTelegramException:
-                stream.seek(0)
-                bot.send_document(chat_id, stream, caption=caption,
-                                  reply_markup=_service_nav_markup(user_id, "svc:home"))
-        try:
-            bot.edit_message_text("اكتملت معالجة الفيديو وإرساله بنجاح ✓",
-                                  chat_id, status_message_id,
-                                  reply_markup=_service_nav_markup(user_id, "svc:home"))
-        except Exception:
-            logger.debug("Could not update video enhancement status message", exc_info=True)
+        _finish_video_card(chat_id, user_id, status_message_id, output_path, caption,
+                           "اكتملت معالجة الفيديو وإرساله بنجاح ✓")
         _service_log(user_id, "video_enhance", "Enhanced uploaded video with FFmpeg", "ok")
     except Exception as exc:
         logger.exception("Video enhancement failed for user %s", user_id)
@@ -9726,24 +9929,14 @@ def _download_worker(chat_id, user_id, url, wait_state=None):
                             attempt_index + 1)
         if info is None or file_path is None:
             raise RuntimeError("تعذّر تجهيز ملف فيديو قابل للإرسال.")
-        file_size = os.path.getsize(file_path)
         title = str(info.get("title") or "Video")[:180]
-        if wait_state:
-            wait_state["final_text"] = "✅  اكتمل التنزيل. أُرفق الفيديو بالرسالة التالية بأعلى جودة أمكن توفيرها ضمن حد الإرسال."
-        with open(file_path, "rb") as stream:
-            caption = "الفيديو: " + esc(title)
-            markup = _service_nav_markup(user_id, "svc:home")
-            if file_path.lower().endswith(".mp4"):
-                try:
-                    bot.send_video(chat_id, stream, caption=caption, supports_streaming=True,
-                                   reply_markup=markup)
-                except ApiTelegramException:
-
-
-                    stream.seek(0)
-                    bot.send_document(chat_id, stream, caption=caption, reply_markup=markup)
-            else:
-                bot.send_document(chat_id, stream, caption=caption, reply_markup=markup)
+        note = "اكتمل التنزيل بأعلى جودة أمكن توفيرها ضمن حد الإرسال."
+        caption = "الفيديو: " + esc(title) + "\n" + note
+        # Stop animated text edits before changing that same message to media.
+        _stop_dhikr_wait(wait_state, update_message=False)
+        status_id = wait_state["message_id"] if wait_state else None
+        _finish_video_card(chat_id, user_id, status_id, file_path, caption, note,
+                           as_video=file_path.lower().endswith(".mp4"))
         _service_log(user_id, "download", "Completed permitted public video download", "ok")
         return True
     except Exception as exc:
@@ -9793,6 +9986,17 @@ def _download_worker(chat_id, user_id, url, wait_state=None):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _open_video_result_menu(message, text_value, markup):
+    """A menu opened from finished media needs its own text screen."""
+    screen = bot.send_message(message.chat.id, text_value, reply_markup=markup,
+                              disable_web_page_preview=True)
+    if screen:
+        try:
+            bot.edit_message_reply_markup(message.chat.id, message.message_id, reply_markup=None)
+        except Exception:
+            logger.debug("Could not clear the finished video's menu buttons", exc_info=True)
+
+
 @bot.callback_query_handler(func=lambda call: bool(call.data and (
     call.data.startswith("portal:") or call.data.startswith("svc:") or
     call.data.startswith("pub:") or call.data.startswith("lookup:"))))
@@ -9817,26 +10021,31 @@ def _extra_services_callback_impl(call):
     data = call.data.split(":")
     root, action = data[0], data[1] if len(data) > 1 else ""
     en = user_language(user_id) == "en"
+    if root == "portal" and action not in {"home", "groups", "services"}:
+        bot.answer_callback_query(call.id, localized(user_id,
+            "الزر ده مش متاح دلوقتي. افتح /start من جديد.",
+            "This button is no longer available. Open /start again."), show_alert=True)
+        return
     bot.answer_callback_query(call.id)
     if root == "portal":
         clear_extra_service_state(user_id)
         if action == "home":
-            _service_edit(call, portal_start_text(user_id), portal_home_markup(user_id))
+            if getattr(msg, "content_type", "") in ("video", "document"):
+                _open_video_result_menu(msg, portal_start_text(user_id), portal_home_markup(user_id))
+            else:
+                _service_edit(call, portal_start_text(user_id), portal_home_markup(user_id))
         elif action == "groups":
             _service_edit(call, private_start_text(user_id), private_start_markup(user_id, msg.chat.id))
         elif action == "services":
             _service_edit(call, service_home_text(user_id), service_home_markup(user_id))
-        elif action == "health":
-            if _is_project_owner_id(user_id):
-                _service_edit(call, health_card_text(user_id),
-                              health_markup(user_id, "portal:home", "portal:health"))
-            else:
-                _service_edit(call, portal_start_text(user_id), portal_home_markup(user_id))
         return
     if root == "svc":
         clear_extra_service_state(user_id)
         if action == "home":
-            _service_edit(call, service_home_text(user_id), service_home_markup(user_id))
+            if getattr(msg, "content_type", "") in ("video", "document"):
+                _open_video_result_menu(msg, service_home_text(user_id), service_home_markup(user_id))
+            else:
+                _service_edit(call, service_home_text(user_id), service_home_markup(user_id))
         elif action == "publish":
             _service_edit(call, _publish_screen_text(user_id), _publish_menu_markup(user_id))
         elif action == "lookup":
@@ -9861,11 +10070,17 @@ def _extra_services_callback_impl(call):
                           _service_nav_markup(user_id, "svc:home"))
         elif action == "download":
             _set_extra_service_state(user_id, "video_download")
-            _service_edit(call,
-                ui_card("تحميل الفيديوهات",
-                        ["ابعت رابط عام من YouTube أو TikTok أو Instagram أو Facebook أو X أو Vimeo أو Dailymotion.",
-                         _download_limits_summary()],
-                        "تقدر كمان تختار تحسين فيديو بتبعته مباشرة. /cancel للإلغاء."),
+            platforms = "YouTube أو TikTok أو Instagram أو Facebook أو X أو Vimeo أو Dailymotion"
+            supported = "YouTube, TikTok, Instagram, Facebook, X, Vimeo or Dailymotion"
+            rows = [f"Send a public link from {supported}." if en else f"ابعت رابط عام من {platforms}.",
+                    _download_limits_summary(en)]
+            if DOWNLOAD_MAX_MB < DOWNLOAD_REQUESTED_MAX_MB:
+                rows.append(
+                    f"The {DOWNLOAD_REQUESTED_MAX_MB} MB setting needs a local Bot API."
+                    if en else f"علشان الحد يوصل إلى {DOWNLOAD_REQUESTED_MAX_MB} ميجابايت، لازم واجهة Bot API محلية.")
+            _service_edit(call, ui_card("Video downloader" if en else "تحميل الفيديوهات", rows,
+                "To stop, send /cancel. You can also enhance a video you upload."
+                if en else "تقدر كمان تحسّن فيديو بتبعته مباشرة. للإلغاء ابعت <code>\u200e/cancel\u200e</code>."),
                 _download_service_markup(user_id))
         elif action == "enhance":
             _set_extra_service_state(user_id, "video_enhance")
@@ -9970,6 +10185,16 @@ def _extra_services_callback_impl(call):
             return
 
 
+        if action == "link_cancel":
+            state = _get_extra_service_state(user_id)
+            record = _personal_record(user_id)
+            if state and str(state.get("action", "")).startswith("publish_auth_"):
+                _personal_phone_cancel(user_id)
+                clear_extra_service_state(user_id)
+            _service_edit(call, "تم إلغاء عملية الربط.\n" + _publish_screen_text(user_id),
+                          _publish_menu_markup(user_id))
+            return
+
         if action in {"menu", "tools", "settings", "destinations", "account", "howto",
                       "list", "remove", "schedules", "pause", "resume", "delete",
                       "editcontent", "editinterval", "saved", "saved_delete", "saved_add",
@@ -10062,28 +10287,35 @@ def _extra_services_callback_impl(call):
             if _personal_account_is_ready_for(user_id):
                 _service_edit(call, "حسابك متصل بالفعل ✅", _publish_section_markup(user_id, "account"))
                 return
-            _set_extra_service_state(user_id, "publish_auth_phone_contact", {})
+            link_payload = {"link_chat_id": msg.chat.id, "link_message_id": msg.message_id}
+            _set_extra_service_state(user_id, "publish_auth_phone_contact", link_payload)
             _service_edit(
                 call,
                 "<b>ربط الحساب برقم الهاتف</b>\n"
-                "أرسل رقمك بالصيغة الدولية، مثل <code>+201XXXXXXXXX</code>، أو استخدم زر «مشاركة رقمي».\n"
+                "أرسل رقمك بالصيغة الدولية، مثل <code>+201XXXXXXXXX</code>. يمكنك أيضًا إرسال بطاقة جهة اتصالك.\n"
                 "بعدها سيُرسل Telegram رمز الدخول، وستُكمل التحقق هنا داخل البوت.\n"
                 "بيانات الدخول تمر عبر خادم البوت؛ استخدم هذه الطريقة فقط مع نسختك الموثوقة.\n"
                 "لا تشارك رمز الدخول أو كلمة مرور التحقق بخطوتين مع أي شخص آخر.\n"
                 "/cancel للإلغاء.",
-                _service_nav_markup(user_id, "pub:menu"),
+                _personal_link_cancel_markup(user_id),
             )
-            bot.send_message(msg.chat.id, "يمكنك إدخال رقم الهاتف يدويًا أو مشاركة رقم حسابك:",
-                             reply_markup=_publish_phone_share_keyboard(user_id))
         elif action == "qr":
             if _personal_account_is_ready_for(user_id):
                 _service_edit(call, "حسابك متصل بالفعل ✅", _publish_section_markup(user_id, "account"))
                 return
+            link_payload = {"link_chat_id": msg.chat.id, "link_message_id": msg.message_id}
+            _set_extra_service_state(user_id, "publish_auth_qr", link_payload)
+            _service_edit(call,
+                          "جارٍ تجهيز رمز QR الآمن… لا تشارك الرمز عند ظهوره.\n"
+                          "افتح Telegram من زر الموافقة أو امسح الرمز من الإعدادات ← الأجهزة.",
+                          _personal_link_cancel_markup(user_id))
             try:
-                _begin_personal_qr_link(user_id, msg.chat.id)
-                _service_edit(call, "جارٍ تجهيز رمز QR الآمن… ستصلك صورة الرمز هنا. افتح Telegram من زر الموافقة أو امسح الرمز من الإعدادات ← الأجهزة. لا تشارك الرمز؛ ستُحفظ جلسة حسابك على خادم الاستضافة مشفّرة.", _service_nav_markup(user_id, "pub:account"))
+                _begin_personal_qr_link(user_id, msg.chat.id, message_id=msg.message_id)
             except Exception as exc:
-                _service_edit(call, "تعذر بدء الربط: " + esc(str(exc)[:220]), _publish_section_markup(user_id, "account"))
+                clear_extra_service_state(user_id)
+                _personal_link_update_state(user_id, link_payload,
+                                            "تعذر بدء الربط: " + esc(str(exc)[:220]),
+                                            _publish_menu_markup(user_id))
         elif action == "add":
             if not _personal_account_is_ready_for(user_id):
                 clear_extra_service_state(user_id)
@@ -10632,13 +10864,15 @@ def _process_extra_service_message(message):
     if message.text and message.text.strip().lower() in ("/cancel", "الغاء", "إلغاء", "رجوع"):
         pending = _get_extra_service_state(user_id)
         if pending and str(pending.get("action", "")).startswith("publish_auth_"):
+            payload = pending.get("payload") or {}
+            record = _personal_record(user_id)
             _personal_phone_cancel(user_id)
-        clear_extra_service_state(user_id)
-        if pending and str(pending.get("action", "")).startswith("publish_auth_"):
-            bot.send_message(chat_id, "تم إلغاء عملية ربط الحساب.", reply_markup=types.ReplyKeyboardRemove())
-            bot.send_message(chat_id, _publish_screen_text(user_id),
-                             reply_markup=_publish_menu_markup(user_id))
+            clear_extra_service_state(user_id)
+            _personal_link_update_state(user_id, payload,
+                                        "تم إلغاء عملية الربط.\n" + _publish_screen_text(user_id),
+                                        _publish_menu_markup(user_id), record=record)
         else:
+            clear_extra_service_state(user_id)
             bot.send_message(chat_id, service_home_text(user_id),
                              reply_markup=service_home_markup(user_id))
         return True
@@ -10660,85 +10894,109 @@ def _process_extra_service_message(message):
             _service_log(user_id, "video_enhance", "Enhancement requested", "started")
         return True
     if action == "publish_auth_phone_contact":
+        payload = state.get("payload") or {}
         contact = getattr(message, "contact", None)
         raw_phone = ""
         if contact:
             if getattr(contact, "user_id", None) and int(contact.user_id) != int(user_id):
-                bot.send_message(chat_id, "يجب مشاركة رقم حسابك أنت، وليس جهة اتصال شخص آخر.",
-                                 reply_markup=_publish_phone_share_keyboard(user_id))
+                _personal_link_update_state(user_id, payload,
+                    "يجب إرسال رقم حسابك أنت، وليس جهة اتصال شخص آخر.\nأعد إرسال رقمك أو أرسل /cancel.",
+                    _personal_link_cancel_markup(user_id))
                 return True
             raw_phone = getattr(contact, "phone_number", "") or ""
         elif message.text:
             raw_phone = message.text.strip()
         if not raw_phone:
-            bot.send_message(chat_id, "أرسل رقم الهاتف بالصيغة الدولية أو اضغط «مشاركة رقمي».",
-                             reply_markup=_publish_phone_share_keyboard(user_id))
+            _personal_link_update_state(user_id, payload,
+                                        "أرسل رقم الهاتف بالصيغة الدولية، مثل +201XXXXXXXXX.\nأرسل /cancel للإلغاء.",
+                                        _personal_link_cancel_markup(user_id))
             return True
         phone_number = re.sub(r"[\s()\-]", "", raw_phone)
         if not phone_number.startswith("+") and phone_number.isdigit():
             phone_number = "+" + phone_number
+        link_payload = {"link_chat_id": payload.get("link_chat_id", chat_id),
+                        "link_message_id": payload.get("link_message_id")}
+        _set_extra_service_state(user_id, "publish_auth_code", link_payload)
+        _personal_link_update_state(user_id, link_payload,
+                                    "جارٍ طلب رمز تسجيل الدخول من Telegram…",
+                                    _personal_link_cancel_markup(user_id))
         try:
-            _begin_personal_phone_link(user_id, phone_number, chat_id)
-            _set_extra_service_state(user_id, "publish_auth_code", {})
-            bot.send_message(chat_id, "جارٍ طلب رمز تسجيل الدخول من Telegram…",
-                             reply_markup=types.ReplyKeyboardRemove())
+            _begin_personal_phone_link(user_id, phone_number, chat_id,
+                                       message_id=link_payload.get("link_message_id"))
         except Exception as exc:
-            bot.send_message(chat_id, "تعذر بدء ربط الهاتف: " + esc(str(exc)[:220]),
-                             reply_markup=_publish_menu_markup(user_id))
             clear_extra_service_state(user_id)
+            _personal_link_update_state(user_id, link_payload,
+                                        "تعذر بدء ربط الهاتف: " + esc(str(exc)[:220]),
+                                        _publish_menu_markup(user_id))
         return True
     if action == "publish_auth_code":
         phone_record = _personal_record(user_id)
         if not phone_record or not phone_record.get("auth_pending"):
             note = (phone_record or {}).get("error") or "انتهت جلسة ربط الهاتف. ابدأ الربط من جديد."
+            payload = state.get("payload") or {}
             clear_extra_service_state(user_id)
-            bot.send_message(chat_id, esc(str(note)[:240]), reply_markup=_publish_menu_markup(user_id))
+            _personal_link_update_state(user_id, payload, esc(str(note)[:240]),
+                                        _publish_menu_markup(user_id))
             return True
         code = re.sub(r"[\s-]", "", (message.text or ""))
+        payload = state.get("payload") or {}
         if not code.isdigit() or not (4 <= len(code) <= 8):
-            bot.send_message(chat_id, "أرسل رمز Telegram الرقمي كما وصلك، أو /cancel للإلغاء.")
+            _personal_link_update_state(user_id, payload,
+                                        "أرسل رمز Telegram الرقمي كما وصلك، أو /cancel للإلغاء.",
+                                        _personal_link_cancel_markup(user_id))
             return True
         try:
             result = _personal_phone_submit_code(user_id, code)
             if result == "password":
-                _set_extra_service_state(user_id, "publish_auth_password", {})
-                bot.send_message(chat_id,
+                _set_extra_service_state(user_id, "publish_auth_password", payload)
+                _personal_link_update_state(user_id, payload,
                     "يتطلب الحساب كلمة مرور التحقق بخطوتين. أرسلها لإكمال تسجيل الدخول.\n"
                     "لا يحفظ جود كلمة المرور في قاعدة بياناته أو سجلاته، لكنها تُرسل في محادثة Telegram؛ استخدم نسختك الموثوقة فقط.\n"
-                    "يمكنك الإلغاء باستخدام /cancel.",
-                    reply_markup=types.ReplyKeyboardRemove())
+                    "يمكنك الإلغاء باستخدام /cancel.", _personal_link_cancel_markup(user_id))
             else:
                 clear_extra_service_state(user_id)
-                bot.send_message(chat_id, "تم ربط حساب Telegram الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
-                                 reply_markup=_publish_menu_markup(user_id))
+                _personal_link_update_state(user_id, payload,
+                    "تم ربط حساب Telegram الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
+                    _publish_menu_markup(user_id))
         except Exception as exc:
-            bot.send_message(chat_id, esc(str(exc)[:240]) + "\nأعد المحاولة أو أرسل /cancel للإلغاء.")
+            _personal_link_update_state(user_id, payload,
+                esc(str(exc)[:240]) + "\nأعد المحاولة أو أرسل /cancel للإلغاء.",
+                _personal_link_cancel_markup(user_id))
         return True
     if action == "publish_auth_password":
         phone_record = _personal_record(user_id)
         if not phone_record or not phone_record.get("auth_pending") or not phone_record.get("needs_2fa"):
             note = (phone_record or {}).get("error") or "انتهت جلسة التحقق. ابدأ ربط الهاتف من جديد."
+            payload = state.get("payload") or {}
             clear_extra_service_state(user_id)
-            bot.send_message(chat_id, esc(str(note)[:240]), reply_markup=_publish_menu_markup(user_id))
+            _personal_link_update_state(user_id, payload, esc(str(note)[:240]),
+                                        _publish_menu_markup(user_id))
             return True
         password = message.text or ""
+        payload = state.get("payload") or {}
         if not password.strip() or len(password) > 256:
-            bot.send_message(chat_id, "أرسل كلمة مرور التحقق بخطوتين أو /cancel للإلغاء.")
+            _personal_link_update_state(user_id, payload,
+                                        "أرسل كلمة مرور التحقق بخطوتين أو /cancel للإلغاء.",
+                                        _personal_link_cancel_markup(user_id))
             return True
         try:
             _personal_phone_submit_password(user_id, password)
             clear_extra_service_state(user_id)
-            bot.send_message(chat_id, "تم ربط حساب Telegram الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
-                             reply_markup=_publish_menu_markup(user_id))
+            _personal_link_update_state(user_id, payload,
+                "تم ربط حساب Telegram الشخصي بنجاح ✅\nأصبح الحساب مستقلًا عن بقية المستخدمين.",
+                _publish_menu_markup(user_id))
         except Exception as exc:
-            bot.send_message(chat_id, esc(str(exc)[:240]) + "\nأعد المحاولة أو أرسل /cancel للإلغاء.")
+            _personal_link_update_state(user_id, payload,
+                esc(str(exc)[:240]) + "\nأعد المحاولة أو أرسل /cancel للإلغاء.",
+                _personal_link_cancel_markup(user_id))
         finally:
             password = None
         return True
     if action == "publish_auth_qr":
-        clear_extra_service_state(user_id)
-        bot.send_message(chat_id, "ارجع إلى مركز النشر وابدأ ربط QR من جديد.",
-                         reply_markup=_publish_menu_markup(user_id))
+        payload = state.get("payload") or {}
+        _personal_link_update_state(user_id, payload,
+                                    "افتح Telegram من زر الموافقة أو امسح رمز QR الظاهر هنا.\nأرسل /cancel للإلغاء.",
+                                    _personal_link_cancel_markup(user_id))
         return True
     if action == "publish_save_post":
         if not (message.text or message.photo or message.video or message.document or message.animation):
@@ -12023,9 +12281,6 @@ def sentinel_home_markup(user_id, chat_id=None):
     kb.row(_btn(ui(user_id, "guide"), callback_data="help:center"),
            _btn(ui(user_id, "about"), callback_data="sentinel:about"))
     kb.add(_btn(ui(user_id, "language"), callback_data="sentinel:language"))
-    if _is_project_owner_id(user_id):
-        kb.add(_btn("🩺 صحة البوت" if user_language(user_id) != "en" else "🩺 Bot health",
-                    callback_data="sentinel:health"))
     try:
         username = get_bot_identity().username
         if username:
@@ -12094,153 +12349,6 @@ def sentinel_panel_text(chat_id, user_id=None):
                    "اختر القسم لعرض إعداداته والتحكم فيه.")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# OWNER HEALTH SCREEN — one card, project owner only.
-# It reads what the bot already holds: process uptime, the SQLite file on disk,
-# the newest backup the backup worker wrote, the AI master switch, the download
-# ceilings in force and the groups the bot is registered in. No Telegram call.
-# ─────────────────────────────────────────────────────────────────────────────
-HEALTH_VERSION = "2.0.0"
-PROCESS_STARTED_AT = time.time()
-
-
-def _human_duration(seconds, en=False):
-    """Compact duration: 3d 4h 12m, or 3 يوم 4 ساعة 12 دقيقة."""
-    seconds = max(0, int(seconds or 0))
-    days, remainder = divmod(seconds, 86400)
-    hours, remainder = divmod(remainder, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if en:
-        parts = [f"{days}d" if days else "", f"{hours}h" if hours else "",
-                 f"{minutes}m" if minutes else "",
-                 f"{secs}s" if not (days or hours or minutes) else ""]
-    else:
-        parts = [f"{days} {_arabic_unit(days, 'يوم', 'يومين', 'أيام', 'يوم')}" if days else "",
-                 f"{hours} {_arabic_unit(hours, 'ساعة', 'ساعتين', 'ساعات', 'ساعة')}" if hours else "",
-                 f"{minutes} {_arabic_unit(minutes, 'دقيقة', 'دقيقتين', 'دقائق', 'دقيقة')}" if minutes else "",
-                 f"{secs} ثانية" if not (days or hours or minutes) else ""]
-    return " ".join(part for part in parts if part)
-
-
-def _human_bytes(size, en=False):
-    size = max(0.0, float(size or 0))
-    for unit, arabic in (("KB", "كيلوبايت"), ("MB", "ميجابايت"), ("GB", "جيجابايت")):
-        size /= 1024.0
-        if size < 1024:
-            return "%.1f %s" % (size, unit if en else arabic)
-    return "%.1f %s" % (size, "TB" if en else "تيرابايت")
-
-
-def health_snapshot():
-    """Every number the health card shows, collected once."""
-    now = time.time()
-    db_size = 0
-    try:
-        if os.path.isfile(DB_PATH):
-            db_size = os.path.getsize(DB_PATH)
-            for suffix in ("-wal", "-shm"):
-                if os.path.isfile(DB_PATH + suffix):
-                    db_size += os.path.getsize(DB_PATH + suffix)
-    except OSError:
-        logger.debug("Could not measure the database file", exc_info=True)
-    last_backup, last_backup_at = "", 0.0
-    try:
-        last_backup = _latest_backup_path()
-        if last_backup:
-            last_backup_at = os.path.getmtime(last_backup)
-    except OSError:
-        last_backup = ""
-    groups = 0
-    try:
-        with db() as conn:
-            groups = int(conn.execute("SELECT COUNT(*) AS n FROM group_settings").fetchone()["n"] or 0)
-    except Exception:
-        logger.debug("Could not count the registered groups", exc_info=True)
-    return {
-        "version": HEALTH_VERSION,
-        "uptime_seconds": now - PROCESS_STARTED_AT,
-        "db_path": DB_PATH,
-        "db_size": db_size,
-        "last_backup": last_backup,
-        "last_backup_at": last_backup_at,
-        "backup_age": (now - last_backup_at) if last_backup_at else 0.0,
-        "backup_interval": BACKUP_INTERVAL_MINUTES,
-        "backup_keep": BACKUP_KEEP,
-        "backup_dir": BACKUP_DIR,
-        "backup_error": str(_BACKUP_STATE.get("last_error") or ""),
-        "ai_enabled": ai_feature_enabled(),
-        "download_max_mb": DOWNLOAD_MAX_MB,
-        "download_max_minutes": DOWNLOAD_MAX_MINUTES,
-        "download_concurrent": DOWNLOAD_MAX_CONCURRENT,
-        "download_daily": DOWNLOAD_DAILY_LIMIT,
-        "groups": groups,
-        "session_ready": _session_crypto_ready(),
-    }
-
-
-def health_card_text(user_id):
-    """The one health card, in the same layout as every other screen."""
-    en = user_language(user_id) == "en"
-    data = health_snapshot()
-    if en:
-        rows = [
-            f"Version: <b>{data['version']}</b>",
-            f"Uptime: <b>{_human_duration(data['uptime_seconds'], True)}</b>",
-            f"Database: <b>{_human_bytes(data['db_size'], True)}</b>",
-        ]
-        if data["last_backup"]:
-            rows.append(f"Last backup: <b>{_human_duration(data['backup_age'], True)} ago</b>")
-            rows.append(f"<code>{esc(data['last_backup'])}</code>")
-        elif data["backup_interval"]:
-            rows.append("Last backup: <b>none yet</b>")
-        else:
-            rows.append("Last backup: <b>automatic backups are off</b>")
-        if data["backup_error"]:
-            rows.append(f"⚠️ Last backup attempt failed: <code>{esc(data['backup_error'][:80])}</code>")
-        rows.append(f"AI switch: <b>{'on' if data['ai_enabled'] else 'off (under development)'}</b>")
-        rows.append(f"Downloads: <b>{data['download_max_mb']} MB</b>, <b>{data['download_max_minutes']} min</b>, "
-                    f"<b>{data['download_concurrent']}</b> at a time, "
-                    f"<b>{data['download_daily']}</b> per member per 24h")
-        rows.append(f"Groups registered: <b>{data['groups']}</b>")
-        footer = ("Owner only. Read from the bot's own files and settings; "
-                  "the Bot API has no live group count, so this counts registered groups.")
-        title = "🩺 Bot health"
-    else:
-        rows = [
-            f"الإصدار: <b>{data['version']}</b>",
-            f"مدة التشغيل: <b>{_human_duration(data['uptime_seconds'])}</b>",
-            f"حجم قاعدة البيانات: <b>{_human_bytes(data['db_size'])}</b>",
-        ]
-        if data["last_backup"]:
-            rows.append(f"آخر باك أب: <b>منذ {_human_duration(data['backup_age'])}</b>")
-            rows.append(f"<code>{esc(data['last_backup'])}</code>")
-        elif data["backup_interval"]:
-            rows.append("آخر باك أب: <b>لا يوجد بعد</b>")
-        else:
-            rows.append("آخر باك أب: <b>الباك أب التلقائي متوقف</b>")
-        if data["backup_error"]:
-            rows.append(f"⚠️ آخر محاولة نسخ فشلت: <code>{esc(data['backup_error'][:80])}</code>")
-        rows.append(f"مفتاح الذكاء الاصطناعي: <b>{'مفعّل' if data['ai_enabled'] else 'مقفول (قيد التطوير)'}</b>")
-        rows.append(f"حدود التنزيل: <b>{data['download_max_mb']} ميجابايت</b>، "
-                    f"<b>{data['download_max_minutes']} {_arabic_unit(data['download_max_minutes'], 'دقيقة', 'دقيقتين', 'دقائق', 'دقيقة')}</b>، "
-                    f"<b>{data['download_concurrent']}</b> في نفس الوقت، "
-                    f"<b>{data['download_daily']} {_arabic_unit(data['download_daily'], 'تنزيل', 'تنزيلين', 'تنزيلات', 'تنزيلًا')}</b> لكل عضو كل 24 ساعة")
-        rows.append(f"المجموعات المسجّلة: <b>{data['groups']}</b>")
-        footer = ("خاص بمالك المشروع. تُقرأ من ملفات البوت وإعداداته؛ "
-                  "تيليجرام لا يعطي عددًا حيًّا للمجموعات، فالعدد هنا للمجموعات المسجّلة.")
-        title = "🩺 صحة البوت"
-    return ui_card(title, rows, footer)
-
-
-def health_markup(user_id, back_callback="sentinel:home", refresh_callback="sentinel:health"):
-    en = user_language(user_id) == "en"
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(_btn("🔄 Refresh" if en else "🔄 تحديث", callback_data=refresh_callback))
-    kb.add(ui_back_button(user_id, back_callback))
-    return kb
-
-
-
 def remember_group_admins(chat_id):
     """Refresh the discovery index from Telegram admins and Joud admins."""
     chat = bot.get_chat(chat_id)
@@ -12272,34 +12380,78 @@ def can_manage_group_from_private(user_id, chat_id):
         actor_ok = status in ("administrator", "creator")
         if not actor_ok and status == "member":
             actor_ok = role_rank(get_role(chat_id, user_id)) >= role_rank("admin")
+        if not actor_ok:
+            return False
         bot_status = member_status(chat_id, get_bot_identity().id, force=True)
-        return bool(actor_ok and bot_status in ("administrator", "creator"))
+        return bot_status in ("administrator", "creator")
     except Exception:
         logger.warning("Private group authorization failed for user=%s chat=%s", user_id, chat_id, exc_info=True)
         return False
 
 
-def private_group_list_markup(user_id):
+_PRIVATE_GROUPS_PAGE_SIZE = 10
+_RULES_MAX_UNITS = 3000
+
+
+def _telegram_utf16_units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _rules_display_text(text):
+    # Older deployments may have allowed longer strings. Keep entity markup intact.
+    if _telegram_utf16_units(text) <= _RULES_MAX_UNITS:
+        return text
+    return text.encode("utf-16-le")[:(_RULES_MAX_UNITS - 1) * 2].decode("utf-16-le", "ignore") + "…"
+
+
+def _private_group_list_view(user_id, page=0):
+    en = user_language(user_id) == "en"
     kb = types.InlineKeyboardMarkup(row_width=1)
     with db() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM known_group_admins WHERE user_id=?", (user_id,)
+        ).fetchone()[0]
+        last = max(0, (count - 1) // _PRIVATE_GROUPS_PAGE_SIZE)
+        page = max(0, min(page, last))
         rows = conn.execute(
-            "SELECT chat_id,MAX(group_title) AS group_title FROM known_group_admins "
-            "WHERE user_id=? GROUP BY chat_id ORDER BY group_title COLLATE NOCASE LIMIT 250",
-            (user_id,),
+            "SELECT chat_id, group_title FROM known_group_admins WHERE user_id=? "
+            "ORDER BY group_title COLLATE NOCASE, chat_id LIMIT ? OFFSET ?",
+            (user_id, _PRIVATE_GROUPS_PAGE_SIZE, page * _PRIVATE_GROUPS_PAGE_SIZE),
         ).fetchall()
-    visible = 0
-    # The index is populated from verified group-admin events. Do not make two
-    # live Telegram API calls per row here: opening the list must stay instant.
-    # Every selected group is re-authorized live in private_group_callback.
     for row in rows:
         chat_id = int(row["chat_id"])
-        title = (row["group_title"] or str(chat_id))[:50]
+        title = " ".join((row["group_title"] or "").split())
+        title = (title[:49] + "…") if len(title) > 50 else title
+        title = title or ("Untitled group" if en else "مجموعة بدون اسم")
         kb.add(_btn("👥 " + title, callback_data=f"privategroup:open:{chat_id}"))
-        visible += 1
-    en = user_language(user_id) == "en"
+    navigation = []
+    if page:
+        prev_page = page - 1
+        navigation.append(_btn("‹ Previous" if en else "السابق ‹",
+                               callback_data=f"privategroup:list:{prev_page}"))
+    if page < last:
+        next_page = page + 1
+        navigation.append(_btn("Next ›" if en else "› التالي",
+                               callback_data=f"privategroup:list:{next_page}"))
+    if navigation:
+        kb.row(*navigation)
     kb.row(_btn("⬅️ Back" if en else "⬅️ رجوع", callback_data="privategroup:back"),
            _btn("⌂ Main menu" if en else "⌂ القائمة الرئيسية", callback_data="privategroup:home"))
-    return kb, visible
+    if count:
+        body = "Choose a group to manage its settings." if en else "اختر المجموعة التي تريد إدارة إعداداتها."
+        footer = (f"Page {page + 1} of {last + 1}" if en else f"صفحة {page + 1} من {last + 1}") if last else None
+    else:
+        body = "No groups are listed for you yet." if en else "لا توجد مجموعات مسجّلة لك حتى الآن."
+        footer = ("Give Joud admin rights in the group, then open /panel there as a group admin."
+                  if en else "خلّي جود مشرف في المجموعة، وبعدها افتح /panel هناك من حساب مشرف.")
+    return ui_card("👥 Your groups" if en else "👥 مجموعاتك", [body], footer), kb
+
+
+def _panel_setting_section(key):
+    if key == "rules_enabled":
+        return "rules"
+    return next((section for section, (_, items) in SENTINEL_SECTIONS.items()
+                 if any(item_key == key for item_key, _ in items)), None)
 
 
 def private_group_panel_markup(user_id, chat_id):
@@ -12334,17 +12486,18 @@ def private_group_section_view(user_id, chat_id, section):
     if section in SENTINEL_SECTIONS:
         title, items = SENTINEL_SECTIONS[section]
         title = (SECTION_EN.get(section, (title, {}))[0] if en else title)
-        lines = [f"<b>{esc(title)}</b>"]
+        lines = []
         for key, label in items:
             active = bool(setting(chat_id, key, 0))
             shown = section_label(user_id, section, key, label)
-            status = ("ON" if active else "OFF") if en else ("يعمل" if active else "متوقف")
+            status = ("On" if active else "Off") if en else ("مفعّل" if active else "متوقف")
             lines.append(f"• {esc(shown)}: <b>{status}</b>")
             button = (SECTION_EN.get(section, ("", {}))[1].get(key, label) if en else label)
             kb.add(_btn(f"{button} · {status}",
                         callback_data=f"privategroup:toggle:{chat_id}:{key}"))
         kb.row(back, main_menu)
-        return "\n".join(lines), kb
+        return ui_card(esc(title), lines,
+                       "Tap a button to change its setting." if en else "اضغط على أي زر لتغيير حالته."), kb
     if section == "rules":
         rules_on = bool(setting(chat_id, "rules_enabled", 1))
         rules = setting(chat_id, "rules", "") or ("No custom rules have been added." if en else "لم تُسجّل قوانين مخصصة لهذه المجموعة بعد.")
@@ -12354,28 +12507,35 @@ def private_group_section_view(user_id, chat_id, section):
         kb.add(_btn("✏️ Edit rules" if en else "✏️ تعديل القوانين",
                     callback_data=f"privategroup:rules_edit:{chat_id}"))
         kb.row(back, main_menu)
-        return (("<b>📜 Group rules</b>\n" if en else "<b>📜 قوانين المجموعة</b>\n") +
-                f"{esc(rules)}\n\n" + (("Status: " if en else "الحالة: ") + status)), kb
+        return ui_card("📜 Group rules" if en else "📜 قوانين المجموعة",
+                       [esc(_rules_display_text(rules))],
+                       ("Status: " if en else "الحالة: ") + status), kb
     if section == "admin":
         kb.row(back, main_menu)
-        if en:
-            body = "<b>Administration</b>\nReply to a member: /warn, /mute, /unmute, /ban, /kick. Use /warns and /clearwarns for warnings, /logs for recent actions. Actions require your admin role and the bot's Telegram permissions."
-        else:
-            body = "<b>الإدارة والإشراف</b>\nبالرد على رسالة العضو: /warn للإنذار، /mute للكتم، /unmute لفك الكتم، /ban للحظر، /kick للطرد. استخدم /warns و/clearwarns للإنذارات و/logs لسجل العمليات. يلزم امتلاكك صلاحية الإدارة وصلاحيات البوت اللازمة."
-        return body, kb
+        rows = (["Reply to a member: /warn, /mute, /unmute, /ban, /kick.",
+                 "Warnings: /warns, /clearwarns. Recent actions: /logs."] if en else
+                ["رد على رسالة العضو: /warn للإنذار، /mute للكتم، /unmute لفك الكتم، /ban للحظر، /kick للطرد.",
+                 "الإنذارات: /warns و/clearwarns. سجل العمليات: /logs."])
+        return ui_card("👮 Administration" if en else "👮 الإدارة والإشراف", rows,
+                       "Use these commands inside the group. You and Joud need the relevant admin permissions."
+                       if en else "استخدم الأوامر دي داخل المجموعة. لازم تكون معاك ومع جود الصلاحيات المطلوبة."), kb
     if section == "guide":
         kb.row(back, main_menu)
-        return (("<b>Help center</b>\nChoose a section from the group menu. Reply to a member's message to apply moderation commands." if en else
-                 "<b>مركز المساعدة</b>\nاختر القسم من قائمة المجموعة. لتنفيذ إجراء إداري على عضو، أرسل الأمر ردًا على إحدى رسائله.")), kb
+        return ui_card("❔ Help center" if en else "❔ مركز المساعدة", [
+            "Protection: switch filters and media locks on or off." if en else "الحماية: فعّل الفلاتر وقفْل الوسائط أو أوقفها.",
+            "Group experience: set up welcome and goodbye messages." if en else "المجموعة: تحكّم في رسايل الترحيب والمغادرة.",
+            "Rules: edit what members see when they open the group rules." if en else "القوانين: عدّل القوانين اللي الأعضاء بيشوفوها.",
+        ]), kb
     if section == "about":
         kb.row(back, main_menu)
-        return (("<b>Joud</b>\nGroup controls and protection." if en else
-                 "<b>Joud</b>\nإدارة المجموعة وحمايتها.")), kb
+        return ui_card("ℹ️ Joud", ["Group controls and protection." if en else "إدارة المجموعة وحمايتها."]), kb
     if section == "language":
         kb.add(_btn("العربية" + (" ✓" if not en else ""), callback_data=f"privategroup:lang:{chat_id}:ar"))
         kb.add(_btn("English" + (" ✓" if en else ""), callback_data=f"privategroup:lang:{chat_id}:en"))
         kb.row(back, main_menu)
-        return ("<b>🌐 اختر لغة الواجهة</b>" if not en else "<b>🌐 Choose interface language</b>"), kb
+        return ui_card("🌐 Language" if en else "🌐 اللغة", [
+            "Choose your interface language." if en else "اختر لغة واجهة البوت."
+        ]), kb
     kb.row(back, main_menu)
     return ("قسم غير معروف." if not en else "Unknown section."), kb
 
@@ -12387,158 +12547,135 @@ def private_group_panel_text(user_id, chat_id):
             "SELECT MAX(group_title) AS group_title FROM known_group_admins WHERE chat_id=?",
             (int(chat_id),),
         ).fetchone()
-    title = (row["group_title"] if row else None) or str(chat_id)
-    if user_language(user_id) == "en":
-        return ("<b>Joud — Group settings</b>\n"
-                + f"<b>{esc(title)}</b>\n"
-                + "Changes are saved to this group's settings and reflected in its in-group menu.")
-    return ("<b>Joud — إدارة المجموعة</b>\n"
-            + f"<b>{esc(title)}</b>\n"
-            + "تُحفظ التغييرات في إعدادات المجموعة نفسها، وتنعكس على لوحة التحكم داخل المجموعة.")
+    en = user_language(user_id) == "en"
+    title = (row["group_title"] if row else None) or ("Untitled group" if en else "مجموعة بدون اسم")
+    return ui_card("👥 Group settings" if en else "👥 إدارة المجموعة", [f"<b>{esc(title[:200])}</b>"],
+                   "Changes also apply inside this group." if en else "التغييرات بتتطبق داخل المجموعة كمان.")
 
 
 @bot.message_handler(commands=["groups", "mygroups"])
 def private_groups_command(message):
+    uid = message.from_user.id
     if message.chat.type != "private":
-        send_reply(message, "افتح المحادثة الخاصة مع جود واكتب /groups لإدارة مجموعاتك.")
+        send_reply(message, localized(uid,
+            "افتح المحادثة الخاصة مع جود واكتب /groups لإدارة مجموعاتك.",
+            "Open a private chat with Joud and send /groups to manage your groups."))
         return
-    markup, count = private_group_list_markup(message.from_user.id)
-    if count:
-        text_value = ("<b>👥 Your groups</b>\nChoose the group whose settings you want to manage." if user_language(message.from_user.id) == "en" else
-                      "<b>👥 مجموعاتك</b>\nاختر المجموعة التي تريد إدارة إعداداتها.")
-    else:
-        text_value = ("No groups are registered for you yet. A group appears after Joud is added and promoted, or after you open its menu as an administrator." if user_language(message.from_user.id) == "en" else
-                      "لا توجد مجموعات مسجّلة لك حتى الآن. ستظهر المجموعة تلقائيًا بعد إضافة جود إليها ومنحه صلاحية الإشراف، أو بعد فتح القائمة الرئيسية فيها بصفتك مشرفًا.")
-    send_reply(message, text_value, reply_markup=markup)
+    clear_private_rules_editor(uid)
+    text, markup = _private_group_list_view(uid)
+    send_reply(message, text, reply_markup=markup)
+
+
+def clear_private_rules_editor(user_id, prompt_id=None):
+    with _PENDING_RULE_EDITS_LOCK:
+        pending = _PENDING_PRIVATE_RULE_EDITS.get(user_id)
+        if pending and (prompt_id is None or pending[2] == prompt_id):
+            _PENDING_PRIVATE_RULE_EDITS.pop(user_id, None)
+
+
+def _edit_private_group_page(call, text, markup):
+    """Keep one card. The caller acknowledges the callback exactly once."""
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                              reply_markup=markup, disable_web_page_preview=True)
+        return True
+    except ApiTelegramException as exc:
+        description = str(getattr(exc, "description", "") or exc).casefold()
+        if "message is not modified" in description:
+            return True
+        logger.info("Could not edit private group page: %s", type(exc).__name__)
+        return False
 
 
 def _private_group_callback_impl(call):
-    if not call.message or call.message.chat.type != "private" or call.message.chat.id != call.from_user.id:
-        bot.answer_callback_query(call.id, "افتح القائمة في المحادثة الخاصة مع البوت.", show_alert=True)
-        return
     uid = call.from_user.id
-    data = call.data.split(":")
-    action = data[1] if len(data) > 1 else ""
     en = user_language(uid) == "en"
-    if action == "home":
-        bot.answer_callback_query(call.id)
-        _service_edit(call, portal_start_text(uid), portal_home_markup(uid))
-        return
-    if action == "back":
-        bot.answer_callback_query(call.id)
-        _service_edit(call, private_start_text(uid), private_start_markup(uid, call.message.chat.id))
-        return
-    if action == "list":
-        markup, count = private_group_list_markup(uid)
-        text_value = (("<b>👥 Your groups</b>\nChoose the group whose settings you want to manage." if en else
-                       "<b>👥 مجموعاتك</b>\nاختر المجموعة التي تريد إدارة إعداداتها.") if count else
-                      ui_card("👥 Your groups" if en else "👥 مجموعاتك",
-                              ["No verified groups are available yet." if en else
-                               "لا توجد مجموعات متحققة حاليًا."],
-                              "Your group appears after Joud is added and promoted to administrator."
-                              if en else
-                              "مجموعتك بتظهر تلقائيًا بعد إضافة جود ومنحه صلاحية الإشراف."))
-        bot.answer_callback_query(call.id)
-        try:
-            bot.edit_message_text(text_value, call.message.chat.id, call.message.message_id, reply_markup=markup)
-        except ApiTelegramException as exc:
-            if "message is not modified" not in str(exc).lower():
-                logger.info("Could not edit private group page; avoiding duplicate menu: %s", type(exc).__name__)
-                bot.answer_callback_query(call.id, "تعذر تحديث الصفحة. أعد فتح القائمة.", show_alert=True)
-        return
-    if len(data) < 3 or not re.fullmatch(r"-?\d+", data[2]):
-        bot.answer_callback_query(call.id, "معرّف المجموعة غير صالح.", show_alert=True)
-        return
-    chat_id = int(data[2])
-    if not can_manage_group_from_private(uid, chat_id):
-        bot.answer_callback_query(call.id,
-            "لم تعد تملك صلاحية إدارة المجموعة أو أن البوت لم يعد مشرفًا." if not en else
-            "You no longer have admin access, or the bot is no longer an administrator.", show_alert=True)
-        return
-    if action == "open":
-        text_value = private_group_panel_text(uid, chat_id)
-        markup = private_group_panel_markup(uid, chat_id)
-    elif action == "section" and len(data) == 4:
-        section = data[3]
-        if section not in {"security", "community", "rules", "admin", "guide", "about", "language"}:
-            bot.answer_callback_query(call.id, "هذا القسم غير معروف.", show_alert=True)
-            return
-        text_value, markup = private_group_section_view(uid, chat_id, section)
-        bot.answer_callback_query(call.id)
-    elif action == "lang" and len(data) == 4:
-        selected = data[3]
-        if selected not in {"ar", "en"}:
-            bot.answer_callback_query(call.id, "Unsupported language.", show_alert=True)
-            return
-        save_user_language(uid, selected)
-        text_value = private_group_panel_text(uid, chat_id)
-        markup = private_group_panel_markup(uid, chat_id)
-        bot.answer_callback_query(call.id, LANG_TEXT[selected]["saved"])
-    elif action == "toggle" and len(data) == 4:
-        key = data[3]
-        allowed = {
-            key for _, items in SENTINEL_SECTIONS.values() for key, _ in items
-        } | {"rules_enabled"}
-        if key not in allowed:
-            bot.answer_callback_query(call.id, "هذا الإعداد غير معروف.", show_alert=True)
-            return
-        new_value = 0 if setting(chat_id, key, 0) else 1
-        delete_required = key in {
-            "anti_links", "anti_badwords", "anti_repeat",
-            "lock_photos", "lock_videos", "lock_documents", "lock_stickers", "lock_voice",
-            "lock_video_notes", "lock_animations", "lock_contacts", "lock_locations", "lock_polls",
-        }
-        if new_value and delete_required and not bot_can_delete_messages(chat_id):
-            bot.answer_callback_query(call.id,
-                "امنح البوت صلاحية حذف الرسائل أولًا." if not en else
-                "Grant the bot permission to delete messages first.", show_alert=True)
-            return
-        set_setting(chat_id, key, new_value)
-        log_action(chat_id, uid, None, "تغيير إعداد من الخاص", f"{key}={new_value}")
-        if key == "rules_enabled":
-            section = "rules"
-        else:
-            section = next((name for name, (_, items) in SENTINEL_SECTIONS.items()
-                            if key in dict(items)), "security")
-        text_value, markup = private_group_section_view(uid, chat_id, section)
-        bot.answer_callback_query(call.id, "تم حفظ الإعداد." if not en else "Setting saved.")
-    elif action == "rules":
-        rules_text = setting(chat_id, "rules", "") or ""
-        if re.sub(r"\s+", " ", rules_text).strip() in {
-            "يرجى احترام قوانين المجموعة.", "يرجى احترام قوانين المجموعة"
-        }:
-            rules_text = "لم يتم تسجيل قوانين مخصصة لهذه المجموعة بعد."
-        heading = "📜 Group rules" if en else "📜 قوانين المجموعة"
-        edit_text = ("Use the button below to replace these rules." if en else
-                     "استخدم الزر أدناه لإرسال القوانين الجديدة مباشرةً.")
-        kb = types.InlineKeyboardMarkup()
-        kb.add(_btn("✏️ Edit rules" if en else "✏️ تعديل القوانين",
-                    callback_data=f"privategroup:rules_edit:{chat_id}"))
-        kb.add(_btn("⬅️ Group settings" if en else "⬅️ إعدادات المجموعة",
-                    callback_data=f"privategroup:open:{chat_id}"))
-        text_value = ui_card(heading, [esc(rules_text)], edit_text)
-        markup = kb
-        bot.answer_callback_query(call.id)
-    elif action == "rules_edit":
-        with _PENDING_RULE_EDITS_LOCK:
 
-            _PENDING_PRIVATE_RULE_EDITS[uid] = (chat_id, time.monotonic() + _RULE_EDIT_TTL)
-        prompt = ("Send the complete new rules in your next private message within five minutes. Send /cancel to stop."
-                  if en else "أرسل القوانين الجديدة كاملة في رسالتك التالية هنا خلال خمس دقائق. أرسل /cancel للإلغاء.")
-        bot.answer_callback_query(call.id, "Rules editing is ready." if en else "تم فتح خطوة تعديل القوانين.")
-        _service_edit(call, ui_card("✏️ Rules" if en else "✏️ تعديل القوانين", [prompt]),
-                      _service_nav_markup(uid, f"privategroup:open:{chat_id}"))
+    def answer(ar="", english="", alert=False):
+        text = english if en else ar
+        bot.answer_callback_query(call.id, text=text or None, show_alert=alert)
+
+    if not call.message or call.message.chat.type != "private" or call.message.chat.id != uid:
+        answer("افتح القائمة في المحادثة الخاصة مع البوت.", "Open this menu in your private chat with the bot.", True)
         return
+    data = (call.data or "").split(":")
+    action = data[1] if len(data) > 1 else ""
+    prompt_id = call.message.message_id
+    notice = ("", "")
+    if action in {"home", "back", "list"}:
+        if action == "home":
+            text, markup = portal_start_text(uid), portal_home_markup(uid)
+        elif action == "back":
+            text, markup = private_start_text(uid), private_start_markup(uid, call.message.chat.id)
+        elif len(data) == 2 or (len(data) == 3 and re.fullmatch(r"[0-9]{1,8}", data[2])):
+            text, markup = _private_group_list_view(uid, int(data[2]) if len(data) == 3 else 0)
+        else:
+            answer("رقم الصفحة غير صالح.", "Invalid page number.", True)
+            return
     else:
-        bot.answer_callback_query(call.id)
+        arity = {"open": 3, "section": 4, "lang": 4, "toggle": 4, "rules": 3, "rules_edit": 3}.get(action)
+        if len(data) != arity or not re.fullmatch(r"-[0-9]{1,16}", data[2]):
+            answer("الزر غير صالح. افتح /groups وحاول تاني.", "Invalid button. Open /groups and try again.", True)
+            return
+        chat_id = int(data[2])
+        if not can_manage_group_from_private(uid, chat_id):
+            answer("مش معاك صلاحية إدارة المجموعة، أو جود مبقاش مشرف فيها.",
+                   "You do not have admin access, or Joud is no longer an administrator.", True)
+            return
+        if action == "open":
+            text, markup = private_group_panel_text(uid, chat_id), private_group_panel_markup(uid, chat_id)
+        elif action in {"section", "rules"}:
+            section = data[3] if action == "section" else "rules"
+            if section not in {*SENTINEL_SECTIONS, "rules", "admin", "guide", "about", "language"}:
+                answer("هذا القسم غير معروف.", "Unknown section.", True)
+                return
+            text, markup = private_group_section_view(uid, chat_id, section)
+        elif action == "lang":
+            selected = data[3]
+            if selected not in {"ar", "en"}:
+                answer("اللغة غير مدعومة.", "Unsupported language.", True)
+                return
+            save_user_language(uid, selected)
+            en = selected == "en"
+            notice = (LANG_TEXT["ar"]["saved"], LANG_TEXT["en"]["saved"])
+            text, markup = private_group_section_view(uid, chat_id, "language")
+        elif action == "toggle":
+            key = data[3]
+            section = _panel_setting_section(key)
+            if section is None:
+                answer("هذا الإعداد غير معروف.", "Unknown setting.", True)
+                return
+            new_value = 0 if setting(chat_id, key, 0) else 1
+            if new_value and section == "security" and not bot_can_delete_messages(chat_id):
+                answer("امنح جود صلاحية حذف الرسائل أولًا.",
+                       "Grant Joud permission to delete messages first.", True)
+                return
+            set_setting(chat_id, key, new_value,
+                        audit=(uid, "تغيير إعداد من الخاص", f"{key}={new_value}"))
+            notice = ("تم حفظ الإعداد.", "Setting saved.")
+            text, markup = private_group_section_view(uid, chat_id, section)
+        elif action == "rules_edit":
+            title = "✏️ Edit rules" if en else "✏️ تعديل القوانين"
+            prompt = ("Use Reply on this card and send the full new rules within five minutes."
+                      if en else "رد على الكارت ده بالقوانين الجديدة كاملة خلال خمس دقايق.")
+            footer = ("Use Cancel below or send <code>/cancel</code> to stop." if en else
+                      "للإلغاء اضغط الزر تحت أو ابعت <code>\u200e/cancel\u200e</code>.")
+            text = ui_card(title, [prompt], footer)
+            markup = types.InlineKeyboardMarkup(row_width=1)
+            markup.add(_btn("❌ Cancel" if en else "❌ إلغاء", callback_data=f"privategroup:section:{chat_id}:rules"))
+    if not _edit_private_group_page(call, text, markup):
+        if notice[0]:
+            answer("تم الحفظ، لكن الصفحة ما اتحدّثتش. افتح /groups من جديد.",
+                   "Saved, but the page could not refresh. Reopen /groups.", True)
+        else:
+            answer("تعذر تحديث الصفحة. افتح /groups من جديد.", "Could not refresh this page. Reopen /groups.", True)
         return
-    try:
-        bot.edit_message_text(text_value, call.message.chat.id, call.message.message_id, reply_markup=markup,
-                              disable_web_page_preview=True)
-    except ApiTelegramException as exc:
-        if "message is not modified" not in str(exc).lower():
-            logger.info("Could not edit private group page; avoiding duplicate menu: %s", type(exc).__name__)
-            bot.answer_callback_query(call.id, "تعذر تحديث الصفحة. أعد فتح القائمة.", show_alert=True)
+    if action == "rules_edit":
+        with _PENDING_RULE_EDITS_LOCK:
+            _PENDING_PRIVATE_RULE_EDITS[uid] = (chat_id, time.monotonic() + _RULE_EDIT_TTL, prompt_id)
+    else:
+        clear_private_rules_editor(uid, prompt_id)
+    answer(*notice)
 
 
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("privategroup:")))
@@ -12546,9 +12683,11 @@ def private_group_callback(call):
     try:
         return _private_group_callback_impl(call)
     except Exception:
-        logger.exception("Private group navigation callback failed: %s", getattr(call, "data", "<no-data>"))
+        logger.exception("Private group navigation callback failed")
         try:
-            bot.answer_callback_query(call.id, "تعذر تنفيذ الزر. حاول مرة أخرى.", show_alert=True)
+            bot.answer_callback_query(call.id, localized(call.from_user.id,
+                "تعذر تنفيذ الزر. افتح /groups وحاول تاني.",
+                "Could not complete this action. Open /groups and try again."), show_alert=True)
         except Exception:
             logger.debug("Could not acknowledge private group callback failure", exc_info=True)
 
@@ -12583,25 +12722,6 @@ def _sentinel_callback_impl(call):
     data = call.data.split(":")
     page = data[1] if len(data) > 1 else "home"
 
-    if page == "health":
-        # Owner-only, and checked before the administrator gate: the project
-        # owner may not be an administrator of this particular group.
-        if not _is_project_owner_id(actor_id):
-            bot.answer_callback_query(call.id, localized(
-                actor_id, "هذه الشاشة لمالك المشروع فقط.", "This screen is for the project owner only."),
-                show_alert=True)
-            return
-        bot.answer_callback_query(call.id)
-        try:
-            bot.edit_message_text(health_card_text(actor_id), chat_id, msg.message_id,
-                                  reply_markup=health_markup(actor_id), disable_web_page_preview=True)
-        except ApiTelegramException as exc:
-            if "message is not modified" not in str(exc).lower():
-                logger.info("Could not refresh the health card: %s", type(exc).__name__)
-                bot.answer_callback_query(call.id, localized(
-                    actor_id, "تعذر تحديث الصفحة.", "Could not refresh the page."), show_alert=True)
-        return
-
     actor_status = member_status(chat_id, actor_id, force=(page in {"toggle", "rules_edit"}))
     actor_role = ("admin" if actor_status == "administrator" else
                   "owner" if actor_status == "creator" else
@@ -12612,45 +12732,24 @@ def _sentinel_callback_impl(call):
     if not bot_is_admin(chat_id):
         bot.answer_callback_query(call.id, localized(actor_id, "يجب ترقية البوت إلى مشرف.", "The bot must be promoted to administrator."), show_alert=True)
         return
-    if page == "rules":
-        rules_text = setting(chat_id, "rules", "") or ""
-        normalized_rules = re.sub(r"\s+", " ", rules_text).strip()
-        if normalized_rules in {"يرجى احترام قوانين المجموعة.", "يرجى احترام قوانين المجموعة"}:
-            rules_text = "لم يتم تسجيل قوانين مخصصة لهذه المجموعة بعد."
-        en = user_language(actor_id) == "en"
-        heading = "📜 Group rules" if en else "📜 قوانين المجموعة"
-        edit_label = "✏️ Edit rules" if en else "✏️ تعديل القوانين"
-        back_label = "⬅️ Main menu" if en else "⬅️ القائمة الرئيسية"
-        kb = types.InlineKeyboardMarkup()
-        rules_on = bool(setting(chat_id, "rules_enabled", 1))
-        toggle_label = ("Disable rules display" if rules_on else "Enable rules display") if en else ("إيقاف عرض القوانين" if rules_on else "تفعيل عرض القوانين")
-        kb.add(_btn(toggle_label, callback_data="sentinel:toggle:rules_enabled"))
-        kb.add(_btn(edit_label, callback_data="sentinel:rules_edit"))
-        kb.add(_btn(back_label, callback_data="sentinel:home"))
-        text_value = ui_card(heading, [esc(rules_text)],
-                             ("Status: enabled" if rules_on else "Status: disabled") if en
-                             else ("الحالة: مفعّلة" if rules_on else "الحالة: متوقفة"))
-        bot.answer_callback_query(call.id)
-        try:
-            bot.edit_message_text(text_value, chat_id, msg.message_id, reply_markup=kb)
-        except ApiTelegramException as exc:
-            if "message is not modified" not in str(exc).lower():
-                logger.info("Could not update group rules page; avoiding duplicate message: %s", type(exc).__name__)
-                bot.answer_callback_query(call.id, "تعذر تحديث الصفحة. أعد فتح القائمة.", show_alert=True)
-        return
     if page == "rules_edit":
-        with _PENDING_RULE_EDITS_LOCK:
-            _PENDING_RULE_EDITS[(chat_id, actor_id)] = time.monotonic() + _RULE_EDIT_TTL
         en = user_language(actor_id) == "en"
         prompt = ("Send the complete new rules in your next message within five minutes. Use /cancel to stop." if en
                   else "أرسل القوانين الجديدة كاملة في الرسالة التالية خلال خمس دقائق. اكتب /cancel للإلغاء.")
-        bot.answer_callback_query(call.id, "Rules editing is ready." if en else "تم فتح خطوة تعديل القوانين.")
-        kb = types.InlineKeyboardMarkup().add(_btn("⬅️ Main menu" if en else "⬅️ القائمة الرئيسية", callback_data="sentinel:home"))
+        kb = types.InlineKeyboardMarkup(row_width=1).add(ui_back_button(actor_id))
         try:
-            bot.edit_message_text(ui_card("✏️ Rules" if en else "✏️ تعديل القوانين", [prompt]), chat_id, msg.message_id, reply_markup=kb)
+            bot.edit_message_text(ui_card("✏️ Rules" if en else "✏️ تعديل القوانين", [prompt]),
+                                  chat_id, msg.message_id, reply_markup=kb)
         except ApiTelegramException as exc:
-            if "message is not modified" not in str(exc).lower():
-                logger.info("Could not show rules-edit prompt in existing panel: %s", type(exc).__name__)
+            description = str(getattr(exc, "description", "") or exc).casefold()
+            if "message is not modified" not in description:
+                bot.answer_callback_query(call.id, localized(actor_id,
+                    "تعذر فتح تعديل القوانين. افتح /panel وحاول تاني.",
+                    "Could not open the editor. Open /panel and try again."), show_alert=True)
+                return
+        with _PENDING_RULE_EDITS_LOCK:
+            _PENDING_RULE_EDITS[(chat_id, actor_id)] = time.monotonic() + _RULE_EDIT_TTL
+        bot.answer_callback_query(call.id, "Rules editing is ready." if en else "تم فتح خطوة تعديل القوانين.")
         return
     if page == "language":
         en = user_language(actor_id) == "en"
@@ -12686,17 +12785,12 @@ def _sentinel_callback_impl(call):
         return
     elif page == "toggle" and len(data) == 3:
         key = data[2]
-        allowed = {key for _, items in SENTINEL_SECTIONS.values() for key, _ in items}
-        if key not in allowed:
+        section = _panel_setting_section(key)
+        if section is None:
             bot.answer_callback_query(call.id, localized(actor_id, "إعداد غير معروف.", "Unknown setting."))
             return
         new_value = 0 if setting(chat_id, key, 0) else 1
-        if new_value and page == "toggle" and key in {
-            "anti_links", "anti_badwords", "anti_repeat",
-            "lock_photos", "lock_videos", "lock_documents", "lock_stickers",
-            "lock_voice", "lock_video_notes", "lock_animations", "lock_contacts",
-            "lock_locations", "lock_polls",
-        } and not bot_can_delete_messages(chat_id):
+        if new_value and section == "security" and not bot_can_delete_messages(chat_id):
             bot.answer_callback_query(
                 call.id,
                 localized(actor_id,
@@ -12705,15 +12799,29 @@ def _sentinel_callback_impl(call):
                 show_alert=True,
             )
             return
-        set_setting(chat_id, key, new_value)
-        log_action(chat_id, actor_id, None, "تغيير إعداد حماية", f"{key}={new_value}")
+        audit_action = "تغيير إعداد حماية" if section == "security" else "تغيير إعداد من لوحة التحكم"
+        set_setting(chat_id, key, new_value, audit=(actor_id, audit_action, f"{key}={new_value}"))
         bot.answer_callback_query(call.id, localized(actor_id, "تم تحديث الإعداد وحفظه.", "Setting updated and saved."))
 
-        page = "rules" if key == "rules_enabled" else next((name for name, (_, items) in SENTINEL_SECTIONS.items() if key in dict(items)), "home")
+        page = section
     else:
         bot.answer_callback_query(call.id)
     if page == "home":
         text_value, markup = sentinel_panel_text(chat_id,actor_id), sentinel_home_markup(actor_id, chat_id)
+    elif page == "rules":
+        en = user_language(actor_id) == "en"
+        rules_on = bool(setting(chat_id, "rules_enabled", 1))
+        rules = setting(chat_id, "rules", "") or DEFAULT_GROUP_RULES
+        text_value = ui_card("📜 Group rules" if en else "📜 قوانين المجموعة",
+                             [esc(_rules_display_text(rules))],
+                             ("Status: enabled" if rules_on else "Status: disabled") if en else
+                             ("الحالة: مفعّلة" if rules_on else "الحالة: متوقفة"))
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        toggle = (("Disable rules display" if rules_on else "Enable rules display") if en else
+                  ("إيقاف عرض القوانين" if rules_on else "تفعيل عرض القوانين"))
+        markup.add(_btn(toggle, callback_data="sentinel:toggle:rules_enabled"))
+        markup.add(_btn("✏️ Edit rules" if en else "✏️ تعديل القوانين", callback_data="sentinel:rules_edit"))
+        markup.add(ui_back_button(actor_id))
     elif page in SENTINEL_SECTIONS:
         title, items = SENTINEL_SECTIONS[page]
         shown_title = (SECTION_EN.get(page, (page.replace("_", " ").title(), {}))[0] if user_language(actor_id) == "en" else title)
@@ -13291,7 +13399,7 @@ if __name__ == "__main__":
     _start_personal_account_runtime()
     _publish_worker_thread = threading.Thread(target=_publish_schedule_worker, name="arakel-publish-scheduler", daemon=True)
     _publish_worker_thread.start()
-    logger.info("Joud v%s starting | Developer: @ix_ik | Owner ID: %s", HEALTH_VERSION, PROJECT_OWNER_ID)
+    logger.info("Joud v%s starting | Developer: @ix_ik | Owner ID: %s", BOT_VERSION, PROJECT_OWNER_ID)
     logger.info("AI configuration: Local=%s, Gemini key slots=%s, Cloudflare=%s; models: Local=%s, Gemini=%s, Cloudflare=%s",
                 LOCAL_AI_BASE_URL or "off",
                 len(GEMINI_API_KEYS),
