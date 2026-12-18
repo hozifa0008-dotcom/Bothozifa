@@ -82,6 +82,7 @@ import difflib
 import hmac
 import http.client
 import html
+import inspect
 import ipaddress
 import json
 import logging
@@ -354,7 +355,28 @@ _MAIN_BUTTON_PREFIXES = (
     "Help center", "Help Center", "About Joud", "About", "Language", "Add to group",
 )
 _EMOJI_ANY_RE = re.compile(_EMOJI_UNIT + r"\s*")
+# Bot API 9.4 added a button colour: primary (blue), success (green), danger
+# (red). Older libraries reject the field, so it is only sent when the installed
+# InlineKeyboardButton actually takes it; otherwise the button is sent plain.
+BTN_STYLE_PRIMARY = "primary"
+BTN_STYLE_SUCCESS = "success"
+BTN_STYLE_DANGER = "danger"
+_BUTTON_STYLE_SUPPORTED = None
+
+
+def button_style_supported():
+    global _BUTTON_STYLE_SUPPORTED
+    if _BUTTON_STYLE_SUPPORTED is None:
+        try:
+            _BUTTON_STYLE_SUPPORTED = "style" in inspect.signature(
+                _ORIGINAL_INLINE_BUTTON.__init__).parameters
+        except Exception:
+            _BUTTON_STYLE_SUPPORTED = False
+    return _BUTTON_STYLE_SUPPORTED
+
+
 def _btn(text, *args, **kwargs):
+    style = kwargs.pop("style", None)
     label = _button_emoji_after_text(text)
     if isinstance(label, str) and not label.startswith(_MAIN_BUTTON_PREFIXES):
         marked = label.rstrip().endswith("✓")
@@ -363,6 +385,8 @@ def _btn(text, *args, **kwargs):
         # that marks the current language. Put it back: it is information.
         if marked and not label.endswith("✓"):
             label = (label + " ✓").strip()
+    if style and button_style_supported():
+        kwargs["style"] = style
     return _ORIGINAL_INLINE_BUTTON(label, *args, **kwargs)
 
 _EMOJI_LINE_RE = re.compile(r"^(\s*(?:•\s*)?(?:<[^>]+>\s*)*)((?:" + _EMOJI_UNIT + r"\s*)+)(.+)$", re.DOTALL)
@@ -1796,7 +1820,7 @@ LEGACY_EN = {
 "عرض إنذارات الأعضاء الآخرين متاح لمشرفي المجموعة فقط.": "Showing another member's warnings is for the group's moderators only.",
 "رد على العضو أو اكتب ID بعد الأمر.": "Reply to the member or write their ID after the command.",
 "لم أحذف أي رسالة؛ سجل أصحاب الرسائل في النطاق غير مكتمل، ولا أستطيع ضمان حماية رسائل صانع جود. اختَر نطاقًا حديثًا بعد تشغيل هذه النسخة.": "Nothing was deleted: the record of who sent which message is incomplete for that range, so I cannot guarantee the project owner's messages are protected. Choose a recent range after this version has been running.",
-"لم أحذف أي رسالة؛ النطاق يحتوي على رسالة لصانع جود وهي محمية.": "Nothing was deleted: the range contains a message from the project owner, and those are protected.",
+"لم أحذف أي رسالة؛ النطاق فيه رسالة لصانع جود.": "Nothing was deleted: the range contains a message from the project owner.",
 "❌ يجب منح جود صلاحية حذف الرسائل قبل تفعيل وسيلة الحماية هذه.": "❌ Grant Joud permission to delete messages before enabling this protection.",
 "الاستخدام: /filterword add|remove|list [كلمة]": "Usage: /filterword add|remove|list [word]",
 "استخدم: /lockmedia الملصقات قفل — أو /lockmedia الملصقات فتح. ويمكنك أيضًا طلب ذلك بعبارة: اقفل الملصقات / افتح الملصقات.": "Use: /lockmedia stickers lock — or /lockmedia stickers unlock. You can also ask in words: اقفل الملصقات / افتح الملصقات.",
@@ -1820,10 +1844,10 @@ LEGACY_EN = {
 "اكتب القوانين بعد الأمر، مثال:\n/setrules 1- الاحترام\n2- ممنوع الإعلانات": "Write the rules after the command, for example: /setrules 1- Respect\n2- No advertising",
 "رد على العضو واكتب الرتبة بعد الأمر.\nمثال: <code>/setrole مشرف</code>": "Reply to the member and write the role after the command.\nExample: <code>/setrole moderator</code>",
 "الرتبة غير معروفة. الرتب المتاحة: الشريك المؤسس، المشرف الأعلى، المدير، المشرف، المساعد، مكتوم، عضو مقيّد، عضو.": "Unknown role. Available roles: Co-founder, Super admin, Manager, Moderator, Helper, Muted, Free member, Member.",
-"صانع جود محمي؛ لا يمكن تغيير رتبته.": "The project owner is protected; their role cannot be changed.",
+"ما ينفع تغيّر رتبة صانع جود.": "The project owner's role cannot be changed.",
 "حدّد العضو بالرد على رسالته؛ لن أفترض هوية الشخص المقصود.": "Name the member by replying to their message; I will not guess who you mean.",
 "لا يمكن تنفيذ هذا الإجراء على نفسك. رد على رسالة العضو المقصود.": "You cannot apply this to yourself. Reply to the member's message instead.",
-"لا يمكن تنفيذ هذا الإجراء على عضو محمي أو مشرف أعلى منك.": "This cannot be applied to a protected member or to an administrator above you.",
+"العضو ده أعلى منك، ما ينفع تنفّذ عليه.": "That member is above you, so no action is applied.",
 "حدد الرتبة المطلوبة بوضوح.": "State the required role clearly.",
 "افتح الخاص مع جود لعرض لوحة مالك المشروع.": "Open the private chat with Joud to see the project owner panel.",
 "هذه اللوحة مخصصة لمالك المشروع فقط.": "This panel is for the project owner only.",
@@ -2336,6 +2360,45 @@ def parse_target(message):
     return None
 
 
+BOT_JOKE_LINE = "صحح ذا البوت 🤦‍♀️"
+
+
+def target_is_the_bot(target_id):
+    """True when a moderation command aims at the bot itself."""
+    try:
+        return int(target_id) == int(get_bot_identity().id)
+    except Exception:
+        return False
+
+
+OWNER_JOKE_LINE = "ذا صاحب البوت ما تقدر تسوي شي، بيزعلنا أنا وانت"
+
+
+def target_is_owner_target(chat_id, target_id):
+    """True when the target is the owner: the group's own owner or the bot's."""
+    try:
+        if is_project_owner_target(chat_id, target_id):
+            return True
+        member = bot.get_chat_member(chat_id, target_id)
+        return getattr(member, "status", "") == "creator"
+    except Exception:
+        return False
+
+
+def refuse_joke_target(message, target_id):
+    """The bot and the owner get a joke line instead of the protected line.
+
+    The backup owner and Telegram administrators keep the plain refusal.
+    """
+    if target_is_the_bot(target_id):
+        send_reply(message, BOT_JOKE_LINE)
+        return True
+    if target_is_owner_target(message.chat.id, target_id):
+        send_reply(message, OWNER_JOKE_LINE)
+        return True
+    return False
+
+
 def target_is_protected(chat_id, target_id, actor_id):
     """Prevent actions against self, the project creator, Telegram admins, backup owners and higher ranks.
 
@@ -2705,7 +2768,7 @@ def private_start_text(user_id):
     if en:
         return ui_card("Joud", ["Group management and protection."],
                        "Choose a section to continue.")
-    return ui_card("Joud", ["إدارة المجموعات وحمايتها من لوحة واحدة."],
+    return ui_card("جود", ["إدارة المجموعات وحمايتها من لوحة واحدة."],
                    "اختر القسم للمتابعة.")
 
 
@@ -3115,7 +3178,7 @@ def about_command(message):
                   "Redistribution or resale of modified versions requires written permission.\n"
                   "Third-party components remain subject to their own licenses.")
     else:
-        answer = ("<b>◈ Joud</b>\nمنظومة متطورة لإدارة المجموعات وحمايتها.\n"
+        answer = ("<b>◈ جود</b>\nمنظومة متطورة لإدارة المجموعات وحمايتها.\n"
                   "تعمل باستخدام Python وSQLite وTelegram Bot API.\n\n"
                   "<b>Development | @ix_ik</b>\n"
                   "إعادة توزيع المشروع أو بيع النسخ المعدّلة يتطلب إذنًا كتابيًا.\n"
@@ -3128,7 +3191,7 @@ def help_center_text(user_id):
     if en:
         return ui_card("Joud — Help Center",
                        ["Choose the topic you need. Each page explains how to use the actual bot features."])
-    return ui_card("Joud — مركز المساعدة",
+    return ui_card("مركز المساعدة",
                    ["اختر الموضوع اللي عايز تعرفه، وكل صفحة بتشرح الأزرار الحقيقية خطوة بخطوة."])
 
 def help_center_markup(user_id):
@@ -3264,6 +3327,8 @@ def moderation(message):
     if target is None:
         send_reply(message, "رد على رسالة العضو أو اكتب ID بعد الأمر.")
         return
+    if refuse_joke_target(message, target):
+        return
     if target_is_protected(message.chat.id, target, message.from_user.id):
         send_reply(message, "لا يمكن تطبيق هذا الإجراء على نفسك أو على مشرف.")
         return
@@ -3356,6 +3421,8 @@ def warn(message):
     if target is None:
         send_reply(message, "رد على العضو أو اكتب ID بعد /warn.")
         return
+    if refuse_joke_target(message, target):
+        return
     if target_is_protected(message.chat.id, target, message.from_user.id):
         send_reply(message, "لا يمكن إنذار نفسك أو مشرف.")
         return
@@ -3422,6 +3489,8 @@ def clearwarns(message):
     target = parse_target(message)
     if target is None:
         send_reply(message, "رد على العضو أو اكتب ID بعد الأمر.")
+        return
+    if refuse_joke_target(message, target):
         return
     if target_is_protected(message.chat.id, target, message.from_user.id):
         send_reply(message, "لا يمكنك تصفير إنذارات نفسك أو رتبة مساوية أو أعلى منك.")
@@ -3543,7 +3612,7 @@ def purge(message):
         send_reply(message, "لم أحذف أي رسالة؛ سجل أصحاب الرسائل في النطاق غير مكتمل، ولا أستطيع ضمان حماية رسائل صانع جود. اختَر نطاقًا حديثًا بعد تشغيل هذه النسخة.")
         return
     if any(bool(row["is_project_owner"]) for row in authors):
-        send_reply(message, "لم أحذف أي رسالة؛ النطاق يحتوي على رسالة لصانع جود وهي محمية.")
+        send_reply(message, "لم أحذف أي رسالة؛ النطاق فيه رسالة لصانع جود.")
         return
     deleted = 0
     for message_id in range(start_id, end_id + 1):
@@ -3940,14 +4009,16 @@ ECONOMY_CLUB_MAX_SKILL = 10
 ECONOMY_MAX_AMOUNT = 1000000000
 
 # job key (normalized) → (Arabic name, English name, pay per collection, cooldown)
+# The salary waits 20 minutes for every job; the pay is what changes.
+ECONOMY_SALARY_COOLDOWN = 20 * 60
 ECONOMY_JOBS = {
-    "مزارع": ("مزارع", "Farmer", 120, 2 * 3600),
-    "عامل": ("عامل", "Worker", 180, 3 * 3600),
-    "سواق": ("سواق", "Driver", 250, 4 * 3600),
-    "تاجر": ("تاجر", "Trader", 400, 6 * 3600),
-    "مهندس": ("مهندس", "Engineer", 600, 8 * 3600),
-    "دكتور": ("دكتور", "Doctor", 800, 10 * 3600),
-    "رجل اعمال": ("رجل أعمال", "Business owner", 1200, 12 * 3600),
+    "مزارع": ("مزارع", "Farmer", 120, ECONOMY_SALARY_COOLDOWN),
+    "عامل": ("عامل", "Worker", 180, ECONOMY_SALARY_COOLDOWN),
+    "سواق": ("سواق", "Driver", 250, ECONOMY_SALARY_COOLDOWN),
+    "تاجر": ("تاجر", "Trader", 400, ECONOMY_SALARY_COOLDOWN),
+    "مهندس": ("مهندس", "Engineer", 600, ECONOMY_SALARY_COOLDOWN),
+    "دكتور": ("دكتور", "Doctor", 800, ECONOMY_SALARY_COOLDOWN),
+    "رجل اعمال": ("رجل أعمال", "Business owner", 1200, ECONOMY_SALARY_COOLDOWN),
 }
 ECONOMY_DEFAULT_JOB = "عامل"
 
@@ -3968,6 +4039,20 @@ SHOP_ORDER = tuple(ECONOMY_SHOP)
 ECONOMY_ITEM_ALIASES = {"الماس": "الماسة", "اكل": "وجبة", "عربية": "سيارة", "مركب": "سفينة",
                         "بن": "قهوة", "قهوه": "قهوة", "تليفون": "موبايل", "جوال": "موبايل"}
 
+
+def _econ_item_fold(word):
+    """Spelling-tolerant form of an item word: ة/ه, hamza and ى are one letter."""
+    word = str(word or "").casefold().strip()
+    word = word.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي")
+    return word.replace("ة", "ه")
+
+
+ECONOMY_ITEM_FOLDED = {}
+for _shop_key in ECONOMY_SHOP:
+    ECONOMY_ITEM_FOLDED[_econ_item_fold(_shop_key)] = _shop_key
+for _alias_key, _alias_target in ECONOMY_ITEM_ALIASES.items():
+    ECONOMY_ITEM_FOLDED.setdefault(_econ_item_fold(_alias_key), _alias_target)
+
 ECONOMY_COPY = {
     "need_group": ("أوامر الفلوس بتشتغل جوه المجموعة بس.", "Money commands work inside the group only."),
     "wallet_title": ("💰 محفظتك", "💰 Your wallet"),
@@ -3986,30 +4071,30 @@ ECONOMY_COPY = {
               "Something went wrong and your money did not change. Try again."),
     "help_hint": ("مش فاهمة الأمر ده. اكتب الاقتصاد تشوف كل أوامر الفلوس.",
                   'I did not catch that command. Send "الاقتصاد" to see every money command.'),
-    "invest_usage": ("اكتب: استثمار <المبلغ> — الحد الأدنى {minimum}.",
-                     "Type: استثمار <amount> — the minimum is {minimum}."),
+    "invest_usage": ("اكتب: استثمار <المبلغ> — الحد الأدنى {minimum}. و«اس» لوحدها بتستثمر رصيدك كله.",
+                     "Type: استثمار <amount> — the minimum is {minimum}. Bare «اس» invests your whole balance."),
     "invest_min": ("الحد الأدنى للاستثمار {minimum}.", "The minimum investment is {minimum}."),
     "invest_no_money": ("مش معاك كفاية للاستثمار ده. رصيدك {balance}.",
                         "You do not have enough for that investment. Your balance is {balance}."),
     "invest_cooldown": ("استنى شوية قبل استثمار جديد. باقي {wait}.",
                         "Wait before investing again. {wait} left."),
-    "invest_win": ("✅ <b>الاستثمار نجح</b>\nربحت <b>{percent}%</b> على {stake}.\nالربح: <b>{profit}</b>\nرصيدك الآن: <b>{balance}</b>\nبعد كده: {wait}.",
-                   "✅ <b>The investment worked</b>\nYou gained <b>{percent}%</b> on {stake}.\nProfit: <b>{profit}</b>\nYour balance now: <b>{balance}</b>\nNext one in: {wait}."),
-    "invest_lose": ("❌ <b>الاستثمار فشل</b>\nخسرت <b>{percent}%</b> من {stake}.\nالخسارة: <b>{loss}</b>\nرصيدك الآن: <b>{balance}</b>\nبعد كده: {wait}.",
-                    "❌ <b>The investment failed</b>\nYou lost <b>{percent}%</b> of {stake}.\nLoss: <b>{loss}</b>\nYour balance now: <b>{balance}</b>\nNext one in: {wait}."),
-    "luck_usage": ("اكتب: حظ <المبلغ> — الحد الأدنى {minimum}.",
-                   "Type: حظ <amount> — the minimum is {minimum}."),
+    "invest_win": ('استثمار ناجح\nالمبلغ : {stake}\nنسبة الربح : {percent}\nمبلغ الربح : {profit}\nرصيدك : {balance}',
+                 'Investment worked\nAmount : {stake}\nGain : {percent}\nProfit : {profit}\nBalance : {balance}'),
+    "invest_lose": ('استثمار خسران\nالمبلغ : {stake}\nنسبة الخسارة : {percent}\nمبلغ الخسارة : {loss}\nرصيدك : {balance}',
+                 'Investment lost\nAmount : {stake}\nLoss rate : {percent}\nLoss : {loss}\nBalance : {balance}'),
+    "luck_usage": ("اكتب: حظ <المبلغ> — الحد الأدنى {minimum}. و«ح» لوحدها بتلعب برصيدك كله.",
+                   "Type: حظ <amount> — the minimum is {minimum}. Bare «ح» plays your whole balance."),
     "luck_min": ("الحد الأدنى للحظ {minimum}.", "The minimum luck stake is {minimum}."),
     "luck_no_money": ("مش معاك كفاية للحظ ده. رصيدك {balance}.",
                       "You do not have enough for that stake. Your balance is {balance}."),
     "luck_cooldown": ("استنى شوية قبل محاولة حظ جديدة. باقي {wait}.",
                       "Wait before trying your luck again. {wait} left."),
-    "luck_win": ("🎲 <b>الحظ معاك</b>\nدبلت {stake}.\nالمكسب: <b>{profit}</b>\nرصيدك الآن: <b>{balance}</b>\nبعد كده: {wait}.",
-                 "🎲 <b>Luck is with you</b>\nYou doubled {stake}.\nWinnings: <b>{profit}</b>\nYour balance now: <b>{balance}</b>\nNext try in: {wait}."),
-    "luck_lose": ("🎲 <b>الحظ مش معاك</b>\nخسرت {stake} كله.\nرصيدك الآن: <b>{balance}</b>\nبعد كده: {wait}.",
-                  "🎲 <b>Luck is not with you</b>\nYou lost the whole {stake}.\nYour balance now: <b>{balance}</b>\nNext try in: {wait}."),
-    "salary_card": ("💼 <b>استلمت راتبك</b>\nالوظيفة: {job}\nالراتب: <b>{amount}</b>\nرصيدك الآن: <b>{balance}</b>\nالراتب الجاي بعد: {wait}.",
-                    "💼 <b>Salary collected</b>\nJob: {job}\nSalary: <b>{amount}</b>\nYour balance now: <b>{balance}</b>\nNext salary in: {wait}."),
+    "luck_win": ('حظك\nالنتيجة : كسبت\nالمبلغ : {stake}\nرصيدك : {balance}\nباقي : {wait}',
+                 'Your luck\nResult : won\nAmount : {stake}\nBalance : {balance}\nNext in : {wait}'),
+    "luck_lose": ('حظك\nالنتيجة : خسرت\nالمبلغ : {stake}\nرصيدك : {balance}\nباقي : {wait}',
+                 'Your luck\nResult : lost\nAmount : {stake}\nBalance : {balance}\nNext in : {wait}'),
+    "salary_card": ('راتبك\nالوظيفة : {job}\nالمبلغ : {amount}\nرصيدك : {balance}\nباقي : {wait}',
+                 'Your salary\nJob : {job}\nAmount : {amount}\nBalance : {balance}\nNext in : {wait}'),
     "salary_cooldown": ("راتبك لسه مش جاهز. الوظيفة: {job} — باقي {wait}.",
                         "Your salary is not ready yet. Job: {job} — {wait} left."),
     "jobs_title": ("🛠️ الوظائف", "💼 Jobs"),
@@ -4020,15 +4105,29 @@ ECONOMY_COPY = {
                 "✅ Your job is now <b>{job}</b>\n{pay} every {wait}."),
     "work_usage": ("اكتب: اشتغل <الوظيفة>. واكتب وظائف تشوف القائمة كلها.",
                    'Type "اشتغل <job>", or send "وظائف" for the full list.'),
-    "properties_title": ("📦 ممتلكاتك", "🏠 Your properties"),
+    "properties_title": ('ممتلكاتك',
+                 'Your properties'),
     "properties_empty": ("لسه مفيش حاجة باسمك. اكتب متجر تشوف اللي تقدر تشتريه.",
                          'You own nothing yet. Send "متجر" to see what you can buy.'),
-    "property_row": ("{emoji} {item} ×{count} — {amount}", "{emoji} {item} ×{count} — {amount}"),
-    "properties_footer": ("قيمة الممتلكات: <b>{value}</b> · الثروة: <b>{wealth}</b>",
-                          "Property value: <b>{value}</b> · Wealth: <b>{wealth}</b>"),
+    "property_row": ('{item} : {count}',
+                 '{item} : {count}'),
+    "properties_footer": ('القيمة : {value}',
+                 'Value : {value}'),
     "shop_title": ("🛒 المتجر", "🛒 Shop"),
     "shop_row": ("{emoji} {item} — {amount}", "{emoji} {item} — {amount}"),
-    "sell_usage": ("اكتب: بيع <اسم الحاجة> — مثال: بيع سيارة.", "Send: بيع <item> — for example: بيع سيارة."),
+    "sell_usage": ("اكتب: بيع <اسم الحاجة> — مثال: بيع سيارة. و«بيع ممت» تبيع كل حاجة عندك مرة واحدة.",
+                   'Send: بيع <item> — for example: بيع سيارة. «بيع ممت» sells everything you own at once.'),
+    "sell_all_card": ('تم البيع',
+                 'Sold'),
+    "sell_all_none": ("مفيش ممتلكات تتباع.", "You own nothing to sell."),
+    "sell_all_count": ('عدد الحاجات : {count}',
+                 'Items sold : {count}'),
+    "sell_all_gross": ('قبل الخصم : {amount}',
+                 'Before the cut : {amount}'),
+    "sell_all_net": ('بعد الخصم : {amount}',
+                 'After the cut : {amount}'),
+    "sell_all_balance": ('رصيدك : {amount}',
+                 'Balance : {amount}'),
     "sell_none": ("مش عندك {item} تبيعه.", "You have no {item} to sell."),
     "sell_card": ("💵 بيع", "💵 Sell"),
     "sell_row_item": ("الحاجة ↤ ( {item} )", "Item ↤ ( {item} )"),
@@ -4041,12 +4140,12 @@ ECONOMY_COPY = {
                   'Type "اشتري <item>". Send "متجر" for the list and prices.'),
     "buy_no_money": ("مش معاك كفاية. السعر {cost} ورصيدك {balance}.",
                      "Not enough money. The price is {cost} and your balance is {balance}."),
-    "buy_ok": ("✅ اشتريت {item} ×{count} بـ <b>{cost}</b>.\nرصيدك الآن: <b>{balance}</b>.\nعندك منها: <b>{owned}</b>.",
-               "✅ You bought {item} ×{count} for <b>{cost}</b>.\nYour balance now: <b>{balance}</b>.\nYou own: <b>{owned}</b>."),
-    "club_none": ("<b>🏟️ مفيش نادي باسمك</b>\n\nاكتب: انشئ نادي <اسم النادي> — الرسوم {fee}.",
+    "buy_ok": ('تم الشراء\nالحاجة : {item}\nالسعر : {cost}\nرصيدك : {balance}',
+                 'Bought\nItem : {item}\nPrice : {cost}\nBalance : {balance}'),
+    "club_none": ("<b>🏟️ مفيش نادي باسمك</b>\nاكتب : انشئ نادي <اسم النادي> — الرسوم {fee}.",
                   '🏟️ <b>You have no club</b>\nType "انشئ نادي <name>" — the fee is {fee}.'),
     "club_title": ("🏟️ {name}", "🏟️ {name}"),
-    "club_row_player": ("{index}. {name} — مهارة {skill}", "{index}. {name} — skill {skill}"),
+    "club_row_player": ("◈ {name} ↤ ( مهارة {skill} )", "◈ {name} ↤ ( skill {skill} )"),
     "club_points": ("النقاط: <b>{points}</b>", "Points: <b>{points}</b>"),
     "club_players": ("اللاعبين: <b>{count}/{maximum}</b>", "Players: <b>{count}/{maximum}</b>"),
     "club_footer": ("النقاط = مجموع مهارات لاعبينك · ضم لاعب <اسم> · تدريب <اسم>",
@@ -4086,13 +4185,14 @@ ECONOMY_COPY = {
                           "Not enough money. Your balance is {balance}."),
     "transfer_ok": ("✅ حوّلت <b>{amount}</b> إلى {name}.\nرصيدك الآن: <b>{balance}</b>.",
                     "✅ You sent <b>{amount}</b> to {name}.\nYour balance now: <b>{balance}</b>."),
-    "rich_title": ("🏆 أغنى الأعضاء", "🏆 Richest members"),
+    "rich_title": ('الأغنياء',
+                 'Richest members'),
     "rich_empty": ("لسه محدش استخدم نظام الفلوس في المجموعة. اكتب ف تبدأ.",
                    'Nobody has used the money system yet. Send "ف" to start.'),
-    "rich_row": ("{index}. {name} — <b>{wealth}</b> (رصيد {balance} + ممتلكات {properties})",
-                 "{index}. {name} — <b>{wealth}</b> (balance {balance} + properties {properties})"),
-    "rich_footer": ("الترتيب بالثروة، وبيشمل الأعضاء اللي استخدموا نظام الفلوس.",
-                    "Ranked by wealth, among members who have used the money system."),
+    "rich_row": ('{place} : {name} — {wealth}',
+                 '{place} : {name} — {wealth}'),
+    "rich_footer": ("الترتيب بالثروة من الأعلى للأقل، وبيشمل الأعضاء اللي استخدموا نظام الفلوس.",
+                    "Ranked by wealth, highest first, among members who have used the money system."),
     "games_locked": ("🔒 <b>الألعاب مقفولة</b>\nالاستثمار والحظ والنادي مقفولين بقرار من إدارة المجموعة.\nالرصيد والراتب والتحويل والمتجر شغالين عادي.",
                      "🔒 <b>The games are closed</b>\nInvesting, luck and clubs are switched off by the group administrators.\nBalance, salary, transfers and the shop still work."),
     "games_off": ("🔒 <b>قفلت الألعاب</b>\nالاستثمار والحظ والنادي اتقفلوا.\nالرصيد والراتب والتحويل والمتجر شغالين عادي.\nلفتحهم: فتح الألعاب.",
@@ -4150,6 +4250,25 @@ def _econ_money(amount, user_id, en=None):
     except (TypeError, ValueError):
         value = 0
     return f"{value:,} {'EGP' if en else 'جنيه'}"
+
+
+def _plain_money(amount, user_id, en=None):
+    """The same amount with no bold tags: every card line is plain text."""
+    return _econ_money(amount, user_id, en).replace("<b>", "").replace("</b>", "")
+
+
+CARD_ORDINALS = ("الأول", "الثاني", "الثالث", "الرابع", "الخامس",
+                 "السادس", "السابع", "الثامن", "التاسع", "العاشر")
+CARD_ORDINALS_EN = ("First", "Second", "Third", "Fourth", "Fifth",
+                    "Sixth", "Seventh", "Eighth", "Ninth", "Tenth")
+
+
+def _card_place(index, en=False):
+    """The word a ranked line starts with: الأول، الثاني، الثالث …"""
+    names = CARD_ORDINALS_EN if en else CARD_ORDINALS
+    if 1 <= int(index) <= len(names):
+        return names[int(index) - 1]
+    return str(index)
 
 
 def _econ_count(count, one, two, few, many):
@@ -4540,7 +4659,7 @@ def _econ_wallet_card(message, target_id, en):
     property_rows = _econ_property_rows(chat_id, target_id)
     property_value = _econ_property_value(chat_id, target_id)
     rows = [_econ_text(user_id, "row_member", en=en,
-                       name=_econ_member_link(chat_id, target_id, en))]
+                       name=esc(ui_member_name(chat_id, target_id)))]
     rows.append(_econ_text(user_id, "row_balance", en=en, amount=_econ_money(balance, user_id, en)))
     rows.append(_econ_text(user_id, "row_job", en=en, job=esc(_econ_job(user_id, job_key, en))))
     # A line that adds nothing is not printed: no empty-property row, and no
@@ -4557,7 +4676,7 @@ def _econ_wallet_card(message, target_id, en):
             rows.append(_b5_text(user_id, "account_row_bank", en=en,
                                  bank=esc(account["bank"]), card=esc(account["card_type"])))
     title = _econ_text(user_id, "wallet_member_title" if target_id != user_id else "wallet_title", en=en)
-    send_reply(message, ui_card(title, rows, footer=_econ_text(user_id, "wallet_footer", en=en)))
+    send_reply(message, ui_card(title, rows))
 
 
 def _economy_wallet_command(message, rest, allow_target=False):
@@ -4629,12 +4748,12 @@ def _economy_invest_command(message, rest):
     wait = _econ_duration(ECONOMY_INVEST_COOLDOWN, user_id, en)
     if won:
         send_reply(message, _econ_text(
-            user_id, "invest_win", en=en, percent=f"+{percent}",
+            user_id, "invest_win", en=en, percent=f"{percent}%",
             stake=_econ_money(stake, user_id, en), profit=_econ_money(change, user_id, en),
             balance=_econ_money(new_balance, user_id, en), wait=wait))
     else:
         send_reply(message, _econ_text(
-            user_id, "invest_lose", en=en, percent=str(abs(percent)),
+            user_id, "invest_lose", en=en, percent=f"{abs(percent)}%",
             stake=_econ_money(stake, user_id, en), loss=_econ_money(abs(change), user_id, en),
             balance=_econ_money(new_balance, user_id, en), wait=wait))
 
@@ -4880,9 +4999,9 @@ def _economy_properties_command(message, rest):
         lines.append(_econ_text(
             user_id, "property_row", en=en, emoji=item[2], item=esc(_econ_item_label(item, en)),
             count=count, amount=_econ_money(item[3] * count, user_id, en)))
+    # An informational card: the property value, never the balance.
     footer = _econ_text(user_id, "properties_footer", en=en,
-                        value=_econ_money(property_value, user_id, en),
-                        wealth=_econ_money(balance + property_value, user_id, en))
+                        value=_econ_money(property_value, user_id, en))
     send_reply(message, ui_card(title, lines, footer=footer))
 
 
@@ -4903,6 +5022,37 @@ def _economy_shop_command(message, rest):
 ECONOMY_SELL_CUT = 20  # per cent kept by the shop
 
 
+def _economy_sell_all_command(message):
+    """بيع ممت: every property in one go, the 20% cut applied to each item."""
+    chat_id, user_id = message.chat.id, message.from_user.id
+    en = user_language(user_id) == "en"
+    rows = _econ_property_rows(chat_id, user_id)
+    if not rows:
+        send_reply(message, _econ_text(user_id, "sell_all_none", en=en))
+        return
+    gross = 0
+    sold = 0
+    for key, count in rows:
+        item = ECONOMY_SHOP.get(key)
+        if item is None:
+            continue
+        gross += item[3] * int(count)
+        sold += int(count)
+    net = gross - (gross * ECONOMY_SELL_CUT // 100)
+    with db() as conn:
+        conn.execute("DELETE FROM economy_items WHERE chat_id=? AND user_id=?",
+                     (int(chat_id), int(user_id)))
+    balance = _econ_credit(chat_id, user_id, net)
+    log_action(chat_id, user_id, user_id, "بيع", f"all {sold} {net}")
+    card_rows = [
+        _econ_text(user_id, "sell_all_count", en=en, count=sold),
+        _econ_text(user_id, "sell_all_gross", en=en, amount=_econ_money(gross, user_id, en)),
+        _econ_text(user_id, "sell_all_net", en=en, amount=_econ_money(net, user_id, en)),
+        _econ_text(user_id, "sell_all_balance", en=en, amount=_econ_money(balance, user_id, en)),
+    ]
+    send_reply(message, ui_card(_econ_text(user_id, "sell_all_card", en=en), card_rows))
+
+
 def _economy_sell_command(message, rest):
     """بيع <item> [count]: sell shop items back at their price minus the cut."""
     chat_id, user_id = message.chat.id, message.from_user.id
@@ -4910,21 +5060,12 @@ def _economy_sell_command(message, rest):
     if not rest:
         send_reply(message, _econ_text(user_id, "sell_usage", en=en))
         return
-    ordered = sorted(ECONOMY_SHOP, key=lambda name: ECONOMY_SHOP[name][3])
-    token = str(rest[0])
-    if token.isdigit() and 1 <= int(token) <= len(ordered):
-        item_key = ordered[int(token) - 1]
-    else:
-        item_key = ECONOMY_ITEM_ALIASES.get(token, token)
-    item = ECONOMY_SHOP.get(item_key)
+    item_key, count = _econ_pick_item(rest)
+    item = ECONOMY_SHOP.get(item_key) if item_key else None
     if item is None:
         send_reply(message, _econ_text(user_id, "sell_usage", en=en))
         return
-    count = 1
-    if len(rest) > 1:
-        parsed = _econ_amount(rest[1])
-        if parsed:
-            count = max(1, parsed)
+    count = max(1, count)
     owned = _economy_owned_count(chat_id, user_id, item_key)
     if owned < count:
         send_reply(message, _econ_text(user_id, "sell_none", en=en,
@@ -4962,27 +5103,64 @@ def _economy_owned_count(chat_id, user_id, item_key):
     return int(row["quantity"]) if row else 0
 
 
+def _econ_item_key(token):
+    """The shop key a typed word names, whatever its ة/ه or hamza spelling."""
+    token = str(token).strip()
+    if not token:
+        return ""
+    direct = ECONOMY_ITEM_ALIASES.get(token, token)
+    if direct in ECONOMY_SHOP:
+        return direct
+    return ECONOMY_ITEM_FOLDED.get(_econ_item_fold(token), direct)
+
+
+def _econ_pick_item(words):
+    """(item_key, count) for a typed purchase or sale.
+
+    A line can carry a number and a name together. The name decides which item
+    it is, so «شراء 1 سفينه» is one ship and never the first item on the card;
+    a number only says how many. A number alone still means the card's number.
+    """
+    words = [str(word) for word in (words or []) if str(word).strip()]
+    item_key, name_at, name_size = None, -1, 0
+    for size in (3, 2, 1):
+        for start in range(0, len(words) - size + 1):
+            candidate = _econ_item_key(" ".join(words[start:start + size]))
+            if candidate in ECONOMY_SHOP:
+                item_key, name_at, name_size = candidate, start, size
+                break
+        if item_key:
+            break
+    leftover = list(words)
+    if item_key:
+        leftover = words[:name_at] + words[name_at + name_size:]
+    elif words and str(words[0]).isdigit():
+        ordered = sorted(ECONOMY_SHOP, key=lambda name: ECONOMY_SHOP[name][3])
+        number = int(words[0])
+        if 1 <= number <= len(ordered):
+            item_key = ordered[number - 1]
+            leftover = words[1:]
+    count = 1
+    for token in leftover:
+        parsed = _econ_amount(token)
+        if parsed:
+            count = parsed
+            break
+    return item_key, count
+
+
 def _economy_buy_command(message, rest):
     chat_id, user_id = message.chat.id, message.from_user.id
     en = user_language(user_id) == "en"
     if not rest:
         send_reply(message, _econ_text(user_id, "buy_usage", en=en))
         return
-    ordered = sorted(ECONOMY_SHOP, key=lambda name: ECONOMY_SHOP[name][3])
-    token = str(rest[0])
-    if token.isdigit() and 1 <= int(token) <= len(ordered):
-        item_key = ordered[int(token) - 1]
-    else:
-        item_key = ECONOMY_ITEM_ALIASES.get(token, token)
-    item = ECONOMY_SHOP.get(item_key)
+    item_key, count = _econ_pick_item(rest)
+    item = ECONOMY_SHOP.get(item_key) if item_key else None
     if item is None:
         send_reply(message, _econ_text(user_id, "buy_usage", en=en))
         return
-    count = 1
-    if len(rest) > 1:
-        parsed = _econ_amount(rest[1])
-        if parsed:
-            count = min(parsed, 100)
+    count = min(max(1, count), 100)
     cost = item[3] * count
     balance = _econ_balance(chat_id, user_id)
     if cost > balance:
@@ -5026,8 +5204,8 @@ def _economy_club_command(message, rest):
     ]
     if players:
         rows.append("")
-        for index, player in enumerate(players, start=1):
-            rows.append(_econ_text(user_id, "club_row_player", en=en, index=index,
+        for player in players:
+            rows.append(_econ_text(user_id, "club_row_player", en=en,
                                    name=esc(player["name"]), skill=player["skill"]))
     send_reply(message, ui_card(_econ_text(user_id, "club_title", en=en, name=esc(club["name"])),
                                 rows, footer=_econ_text(user_id, "club_footer", en=en)))
@@ -5278,20 +5456,12 @@ def _economy_rich_command(message, rest):
         ranking.append((balance + property_value, balance, property_value, owner))
     ranking.sort(key=lambda entry: (-entry[0], entry[3]))
     lines = []
-    for index, (wealth, balance, property_value, owner) in enumerate(ranking[:10], start=1):
+    for index, (wealth, balance, property_value, owner) in enumerate(ranking[:10], start=1):  # noqa: B007
         lines.append(_econ_text(
-            user_id, "rich_row", en=en, index=index, name=_econ_member_link(chat_id, owner, en),
-            wealth=_econ_money(wealth, user_id, en), balance=_econ_money(balance, user_id, en),
-            properties=_econ_money(property_value, user_id, en)))
-    with db() as conn:
-        since = conn.execute(
-            "SELECT MIN(created_at) AS first_at FROM economy_wallets WHERE chat_id=?",
-            (int(chat_id),)).fetchone()
-    footer = _econ_text(user_id, "rich_footer", en=en)
-    if since and since["first_at"]:
-        footer += ("\nمن " if not en else "\nSince ") + log_timestamp(since["first_at"])
-    send_reply(message, ui_card(_econ_text(user_id, "rich_title", en=en), lines,
-                                footer=footer))
+            user_id, "rich_row", en=en, place=_card_place(index, en),
+            name=esc(ui_member_name(chat_id, owner, "member" if en else "عضو")),
+            wealth=_plain_money(wealth, user_id, en)))
+    send_reply(message, ui_card(_econ_text(user_id, "rich_title", en=en), lines))
 
 
 def _economy_games_command(message, enabled):
@@ -5345,10 +5515,10 @@ ECONOMY_ALIASES = (
     ("luck_all", ("تح",)),
     ("gamble", ("مضاربة", "مضاربه", "gamble", "مض")),
     ("gamble_all", ("مضاربة فلوسي", "مضاربه فلوسي")),
-    ("salary", ("راتب", "راتبي", "salary", "رت")),
+    ("salary", ("راتب", "راتبي", "salary", "رت", "ر")),
     ("jobs", ("وظائف", "وظايف", "الوظائف", "الوظايف", "jobs", "وظ")),
     ("work", ("اشتغل", "وظيفة", "work", "شغل")),
-    ("properties", ("ممتلكاتي", "ممتلكات", "properties", "مم")),
+    ("properties", ("ممتلكاتي", "ممتلكات", "properties", "مم", "ممت")),
     ("shop", ("متجر", "المتجر", "shop", "مت")),
     ("buy", ("اشتري", "اشترى", "buy", "شرا", "شراء")),
     ("sell", ("بيع", "sell", "ابيع")),
@@ -5418,6 +5588,12 @@ def _economy_command(text_value):
             return ("wallet_of", rest)
         return None
     if action in {"invest", "luck", "transfer"}:
+        # Bare «اس» invests the whole balance and bare «ح» plays it all on luck;
+        # with an amount they keep meaning that amount.
+        if not rest and action == "invest" and head in {"اس"}:
+            return ("invest_all", [])
+        if not rest and action == "luck" and head in {"ح"}:
+            return ("luck_all", [])
         if rest and _econ_amount(rest[0]) is None:
             return None
         return (action, rest)
@@ -5430,12 +5606,14 @@ def _economy_command(text_value):
     if action == "buy":
         # The card numbers the ten items, so a number is a valid way to buy.
         if rest and not str(rest[0]).isdigit():
-            if ECONOMY_ITEM_ALIASES.get(rest[0], rest[0]) not in ECONOMY_SHOP:
+            if _econ_item_key(rest[0]) not in ECONOMY_SHOP:
                 return None
         return ("buy", rest)
+    if action == "sell" and rest[:1] in (["ممت"], ["كل"], ["الكل"]):
+        return ("sell_all", [])
     if action == "sell":
         if rest and not str(rest[0]).isdigit():
-            if ECONOMY_ITEM_ALIASES.get(rest[0], rest[0]) not in ECONOMY_SHOP:
+            if _econ_item_key(rest[0]) not in ECONOMY_SHOP:
                 return None
         return ("sell", rest)
     return (action, rest)
@@ -5476,6 +5654,8 @@ def _economy_run(message, action, rest):
         _economy_shop_command(message, rest)
     elif action == "buy":
         _economy_buy_command(message, rest)
+    elif action == "sell_all":
+        _economy_sell_all_command(message)
     elif action == "sell":
         _economy_sell_command(message, rest)
     elif action == "club":
@@ -6970,7 +7150,7 @@ CLUB_COPY = {
     "games_locked": ("🔒 الألعاب مقفولة، والنادي من ضمنها.", "🔒 The games are closed, clubs included."),
     "error": ("حصل خطأ وأنا بنفّذ الأمر، ومحصلش أي تغيير. جرّبي تاني.",
               "Something went wrong and nothing changed. Try again."),
-    "no_club": ("<b>🏟️ مفيش نادي باسمك</b>\n\nاكتب: انشاء نادي <اسم النادي> — الرسوم {fee}.",
+    "no_club": ("<b>🏟️ مفيش نادي باسمك</b>\nاكتب : انشاء نادي <اسم النادي> — الرسوم {fee}.",
                 '🏟️ You have no club.\nType "انشاء نادي <name>" — the fee is {fee}.'),
     "created": ("✅ عملت نادي <b>{name}</b> بـ {fee}.\nرصيدك الآن: <b>{balance}</b>.\n"
                 "ضم لاعبين بـ: شراء لاعبين.",
@@ -7995,8 +8175,8 @@ B5_COPY = {
     "error": ("حصل خطأ وأنا بنفّذ الأمر، ومحصلش أي تغيير. جرّبي تاني.",
               "Something went wrong and nothing changed. Try again."),
     "tip": ("بقشيش", "Tip"),
-    "tip_line": ("خد <b>{amount}</b> بقشيش من جود 🌿 رصيدك الآن <b>{balance}</b>",
-                 "Take <b>{amount}</b> as a tip from Joud 🌿 your balance is now <b>{balance}</b>"),
+    "tip_line": ('المبلغ : {amount}\nرصيدك : {balance}\nباقي : {wait}',
+                 'Amount : {amount}\nBalance : {balance}\nNext in : {wait}'),
     "tikka": ("تفكيك", "Unscramble"),
     "tikka_word": ("تفكيك كلمة <b>{word}</b>", "Unscramble <b>{word}</b>"),
     "tikka_how": ("ابعت الحروف مفصولة بمسافات، مثال: <code>{example}</code>",
@@ -8010,7 +8190,7 @@ B5_COPY = {
                     "Send: فكك — I pick a random word and you unscramble it."),
     "steal": ("زرف", "Steal"),
     "steal_usage": ("رد على رسالة العضو واكتب: زرف", "Reply to the member's message and send: زرف"),
-    "steal_self": ("مش هتزرف من نفسك ولا من عضو محمي.", "You cannot steal from yourself or a protected member."),
+    "steal_self": ("مش هتزرف من نفسك ولا من حد أعلى منك.", "You cannot steal from yourself or from someone above you."),
     "steal_nothing": ("مفيش حاجة تتزرف من العضو ده.", "There is nothing to steal from that member."),
     "steal_ok": ("🕵️ نجحت: خدت <b>{amount}</b> من {name} · رصيدك الآن <b>{balance}</b>",
                  "🕵️ It worked: you took <b>{amount}</b> from {name} · your balance is now <b>{balance}</b>"),
@@ -8041,11 +8221,12 @@ B5_COPY = {
                         "Not enough money. The price is {price} and your balance is {balance}."),
     "market_cancelled": ("✅ اتلغى عرض {item} ورجعتلك.", "✅ The {item} listing was cancelled and returned."),
     "weekly": ("جوائز الأسبوع", "Weekly prizes"),
-    "weekly_row": ("{index}. {name} — <b>{amount}</b>", "{index}. {name} — <b>{amount}</b>"),
+    "weekly_row": ('{place} : {name} — {amount}',
+                 '{place} : {name} — {amount}'),
     "weekly_none": ("لسه محدش استخدم نظام الفلوس. اكتب ف تبدأ.",
                     "Nobody has used the money system yet. Send ف to start."),
-    "weekly_paid_title": ("🎁 جوائز الأسبوع\\n{rows}\\nاتضافت لأرصدة الفايزين.",
-                          "🏆 Weekly prizes\\n{rows}\\nThe bonus was added to the winners' balances."),
+    "weekly_paid_title": ('جوائز الأسبوع',
+                 'Weekly prizes'),
     "greeting": ("تحية", "Greeting"),
     "tip_cooldown": ("⏳ خدت بقشيشك، تعالى بعد {wait}.", "⏳ You already took a tip; come back in {wait}."),
     "tip_cap": ("🎯 وصلت حد البقشيش اليومي ({cap}).", "🎯 You reached today's tip limit ({cap})."),
@@ -8147,10 +8328,11 @@ def _b5_tip(message, en):
     _b5_tip_record(chat_id, user_id, amount)
     balance = _econ_credit(chat_id, user_id, amount)
     log_action(chat_id, user_id, user_id, "بقشيش", str(amount))
-    b5_card(message, _b5_text(user_id, "tip", en=en),
-            _b5_text(user_id, "tip_line", en=en,
-                     amount=_econ_money(amount, user_id, en),
-                     balance=_econ_money(balance, user_id, en)))
+    send_reply(message, ui_card(_b5_text(user_id, "tip", en=en), [
+        _b5_text(user_id, "tip_line", en=en,
+                 amount=_plain_money(amount, user_id, en),
+                 balance=_plain_money(balance, user_id, en),
+                 wait=_econ_duration(TIP_COOLDOWN, user_id, en))]))
 
 
 TIKKA_WORDS = (
@@ -8370,7 +8552,7 @@ def _market_show(message, en):
 
 def _market_sell(message, rest, en):
     chat_id, user_id = message.chat.id, message.from_user.id
-    item_key = ECONOMY_ITEM_ALIASES.get(rest[0], rest[0]) if rest else ""
+    item_key = _econ_item_key(rest[0]) if rest else ""
     item = ECONOMY_SHOP.get(item_key)
     price = _econ_amount(rest[1]) if len(rest) > 1 else None
     if item is None or price is None:
@@ -8505,17 +8687,20 @@ def _weekly_richest(chat_id, limit=3):
 
 def _weekly_prize_rows(chat_id, en=False):
     amounts = _weekly_prize_amounts()
-    return [_b5_text(0, "weekly_row", en=en, index=index,
-                     name=_econ_member_link(chat_id, int(row["user_id"]), en),
-                     amount=_econ_money(amounts.get(index, 0), 0, en))
+    return [_b5_text(0, "weekly_row", en=en, place=_card_place(index, en),
+                     name=esc(ui_member_name(chat_id, int(row["user_id"]), "member" if en else "عضو")),
+                     amount=_plain_money(amounts.get(index, 0), 0, en))
             for index, row in enumerate(_weekly_richest(chat_id), start=1)]
 
 
 def _weekly_prizes_card(message, en):
     user_id = message.from_user.id
     lines = _weekly_prize_rows(message.chat.id, en)
-    b5_card(message, _b5_text(user_id, "weekly", en=en),
-            "\n".join(lines) if lines else _b5_text(user_id, "weekly_none", en=en))
+    if not lines:
+        send_reply(message, ui_card(_b5_text(user_id, "weekly", en=en),
+                                    [_b5_text(user_id, "weekly_none", en=en)]))
+        return
+    send_reply(message, _b5_text(user_id, "weekly", en=en) + "\n" + "\n".join(lines))
 
 
 def _weekly_prizes_pay(chat_id, week=None):
@@ -8561,13 +8746,13 @@ def _weekly_prize_tick():
             continue
         if not paid:
             continue
-        lines = [_b5_text(0, "weekly_row", en=False, index=index,
-                          name=_econ_member_link(chat_id, user_id, False),
-                          amount=_econ_money(amount, 0, False))
+        lines = [_b5_text(0, "weekly_row", en=False, place=_card_place(index, False),
+                          name=esc(ui_member_name(chat_id, user_id, "عضو")),
+                          amount=_plain_money(amount, 0, False))
                  for index, user_id, amount in paid]
         try:
-            bot.send_message(chat_id, _b5_text(0, "weekly_paid_title", en=False,
-                                               rows="\n".join(lines)),
+            bot.send_message(chat_id, _b5_text(0, "weekly_paid_title", en=False)
+                             + "\n" + "\n".join(lines),
                              disable_web_page_preview=True)
         except Exception:
             logger.debug("Could not post the weekly prizes to %s", chat_id, exc_info=True)
@@ -8632,8 +8817,9 @@ def _b5_greeting_intent(text_value):
 
 def _b5_greet(message):
     # The greeting is the one place the name appears, and it is a line, not a title.
-    send_reply(message, f"{_b5_greeting_text(message.chat.id)}\n\n"
-                        f"{joud_signature(message.chat.id)}")
+    parts = [part for part in (_b5_greeting_text(message.chat.id),
+                               joud_signature(message.chat.id)) if part]
+    send_reply(message, "\n\n".join(parts))
 
 
 def _b5_command(text_value):
@@ -8670,6 +8856,8 @@ def _b5_handle(message, text_value):
     if not text_value or not message.from_user:
         return False
     en = user_language(message.from_user.id) == "en"
+    if _account_wizard_answer(message, text_value, en):
+        return True
     if _kataba_answer(message, text_value, en):
         return True
     if _tikka_answer(message, text_value, en):
@@ -8740,7 +8928,7 @@ B5_COPY.update({
     "duel_usage": ("رد على رسالة العضو واكتب: مبارزة <المبلغ> — الحد الأدنى {minimum}.",
                    "Reply to the member and send: مبارزة <amount> — the minimum is {minimum}."),
     "duel_self": ("مش هتبارز نفسك.", "You cannot challenge yourself."),
-    "duel_protected": ("مش هتبارز عضو محمي.", "You cannot challenge a protected member."),
+    "duel_protected": ("مش هتبارز حد أعلى منك.", "You cannot challenge someone above you."),
     "duel_pending": ("في مبارزة مفتوحة في المجموعة دلوقتي. استنى لما تخلص.",
                      "A duel is already open in this group. Wait for it to finish."),
     "duel_started": ("⚔️ <b>مبارزة</b>\\n{challenger} تحدى {target} على <b>{stake}</b>.\\n"
@@ -9429,7 +9617,7 @@ def _trigger_answer(message, text_value, en):
 
 
 # ── حسابي · the bank account card, on the wallet balance ──
-BANK_NAMES = ("الأهلي", "مصر", "القاهرة", "CIB", "الإسكندرية", "التجاري الدولي")
+BANK_NAMES = ("الأهلي", "مصر", "القاهرة", "CIB", "الإسكندرية")
 CARD_TYPES = ("فيزا", "ماستر")
 
 B5_COPY.update({
@@ -9444,7 +9632,8 @@ B5_COPY.update({
                         "You have no account yet — send انشاء حساب."),
     "account_row_name": ("الاسم: <b>{name}</b>", "Name: <b>{name}</b>"),
     "account_row_number": ("رقم الحساب: <code>{number}</code>", "Account number: <code>{number}</code>"),
-    "account_row_bank": ("البنك: <b>{bank}</b> — كارت <b>{card}</b>", "Bank: <b>{bank}</b> — <b>{card}</b> card"),
+    "account_row_bank": ('البنك : {bank} — {card}',
+                 'Bank : {bank} — {card}'),
     "account_row_balance": ("الرصيد: <b>{balance}</b>", "Balance: <b>{balance}</b>"),
     "account_row_stolen": ("اتزرف منك: <b>{amount}</b>", "Stolen from you: <b>{amount}</b>"),
     "account_row_took": ("اللي زرفته: <b>{amount}</b>", "You stole: <b>{amount}</b>"),
@@ -9570,23 +9759,90 @@ def _b5_help(message, en):
                                 footer=joud_signature(message.chat.id)))
 
 
-def _account_create(message, rest, en):
+ACCOUNT_WIZARD_TTL = 300  # five minutes to answer a step
+_ACCOUNT_WIZARD = {}
+_ACCOUNT_WIZARD_LOCK = threading.RLock()
+
+B5_COPY.update({
+    "account_ask_bank": ("اختر البنك : {banks}", "Choose the bank : {banks}"),
+    "account_ask_card": ("اختر الكارت : {cards}", "Choose the card : {cards}"),
+    "account_cancelled": ("تم إلغاء إنشاء الحساب.", "Account creation cancelled."),
+})
+
+
+def _account_wizard_key(message):
+    return (int(message.chat.id), int(message.from_user.id))
+
+
+def _account_wizard_state(message):
+    key = _account_wizard_key(message)
+    with _ACCOUNT_WIZARD_LOCK:
+        state = _ACCOUNT_WIZARD.get(key)
+    if state is None:
+        return None
+    if time.time() > float(state["expires"]):
+        with _ACCOUNT_WIZARD_LOCK:
+            _ACCOUNT_WIZARD.pop(key, None)
+        return None
+    return state
+
+
+def _account_wizard_start(message, en):
+    """انشاء حساب opens a two-step conversation: the bank, then the card."""
     chat_id, user_id = message.chat.id, message.from_user.id
-    banks = " · ".join(BANK_NAMES)
-    cards = " · ".join(CARD_TYPES)
-    if _account_row(chat_id, user_id) is not None:
-        row = _account_row(chat_id, user_id)
+    row = _account_row(chat_id, user_id)
+    if row is not None:
         send_reply(message, _b5_text(user_id, "account_exists", en=en,
                                      bank=esc(row["bank"]), number=esc(row["number"])))
         return
-    if len(rest) < 2:
-        send_reply(message, _b5_text(user_id, "account_usage", en=en, banks=banks, cards=cards))
-        return
-    bank = _bank_lookup(rest[0])
-    card = _card_lookup(rest[1])
-    if bank is None or card is None:
-        send_reply(message, _b5_text(user_id, "account_usage", en=en, banks=banks, cards=cards))
-        return
+    with _ACCOUNT_WIZARD_LOCK:
+        _ACCOUNT_WIZARD[_account_wizard_key(message)] = {
+            "step": "bank", "expires": time.time() + ACCOUNT_WIZARD_TTL}
+    send_reply(message, _b5_text(user_id, "account_ask_bank", en=en,
+                                 banks=" · ".join(BANK_NAMES)))
+
+
+def _account_wizard_answer(message, text_value, en):
+    """One answer to the open step. True when this text belonged to the wizard."""
+    state = _account_wizard_state(message)
+    if state is None:
+        return False
+    user_id = message.from_user.id
+    typed = _normalize_ai_text(text_value or "").strip(" .!؟?،؛:ـ")
+    key = _account_wizard_key(message)
+    if typed in {"الغاء", "الغى", "إلغاء", "cancel", "الغاء العملية"}:
+        with _ACCOUNT_WIZARD_LOCK:
+            _ACCOUNT_WIZARD.pop(key, None)
+        send_reply(message, _b5_text(user_id, "account_cancelled", en=en))
+        return True
+    if state["step"] == "bank":
+        bank = _bank_lookup(text_value)
+        if bank is None:
+            # An answer the bot cannot use repeats the same question.
+            send_reply(message, _b5_text(user_id, "account_ask_bank", en=en,
+                                         banks=" · ".join(BANK_NAMES)))
+            return True
+        with _ACCOUNT_WIZARD_LOCK:
+            state["bank"] = bank
+            state["step"] = "card"
+            state["expires"] = time.time() + ACCOUNT_WIZARD_TTL
+        send_reply(message, _b5_text(user_id, "account_ask_card", en=en,
+                                     cards=" · ".join(CARD_TYPES)))
+        return True
+    card = _card_lookup(text_value)
+    if card is None:
+        send_reply(message, _b5_text(user_id, "account_ask_card", en=en,
+                                     cards=" · ".join(CARD_TYPES)))
+        return True
+    with _ACCOUNT_WIZARD_LOCK:
+        _ACCOUNT_WIZARD.pop(key, None)
+    _account_issue(message, state["bank"], card, en)
+    return True
+
+
+def _account_issue(message, bank, card, en):
+    """Issue the account and print the card with its five fields."""
+    chat_id, user_id = message.chat.id, message.from_user.id
     number = _account_number(chat_id, user_id)
     with db() as conn:
         cursor = conn.execute(
@@ -9600,10 +9856,37 @@ def _account_create(message, rest, en):
                                      bank=esc(row["bank"]), number=esc(row["number"])))
         return
     log_action(chat_id, user_id, user_id, "فتح حساب", f"{bank} {card} {number}")
-    b5_card(message, _b5_text(user_id, "account", en=en),
-            _b5_text(user_id, "account_created", en=en, bank=esc(bank), card=esc(card),
-                     number=esc(number)),
-            [_b5_text(user_id, "account_row_number", en=en, number=esc(number))])
+    balance = _econ_balance(chat_id, user_id)
+    name = ui_member_name(chat_id, user_id)
+    rows = [
+        f"{'Name' if en else 'الاسم'} : <b>{esc(name)}</b>",
+        f"{'Account number' if en else 'رقم الحساب'} : {esc(number)}",
+        f"{'Bank' if en else 'البنك'} : <b>{esc(bank)}</b>",
+        f"{'Card' if en else 'الكارت'} : <b>{esc(card)}</b>",
+        f"{'Balance' if en else 'الرصيد'} : <b>{_econ_money(balance, user_id, en)}</b>",
+    ]
+    send_reply(message, ui_card("Account created" if en else "تم انشاء الحساب", rows))
+
+
+def _account_create(message, rest, en):
+    chat_id, user_id = message.chat.id, message.from_user.id
+    banks = " · ".join(BANK_NAMES)
+    cards = " · ".join(CARD_TYPES)
+    if _account_row(chat_id, user_id) is not None:
+        row = _account_row(chat_id, user_id)
+        send_reply(message, _b5_text(user_id, "account_exists", en=en,
+                                     bank=esc(row["bank"]), number=esc(row["number"])))
+        return
+    if len(rest) < 2:
+        # No bank typed with the command: the two-step conversation takes over.
+        _account_wizard_start(message, en)
+        return
+    bank = _bank_lookup(rest[0])
+    card = _card_lookup(rest[1])
+    if bank is None or card is None:
+        send_reply(message, _b5_text(user_id, "account_usage", en=en, banks=banks, cards=cards))
+        return
+    _account_issue(message, bank, card, en)
 
 
 def _account_card(message, en):
@@ -9621,8 +9904,6 @@ def _account_card(message, en):
         _b5_text(user_id, "account_row_number", en=en, number=esc(row["number"])),
         _b5_text(user_id, "account_row_bank", en=en, bank=esc(row["bank"]),
                  card=esc(row["card_type"])),
-        _b5_text(user_id, "account_row_balance", en=en,
-                 balance=_econ_money(balance, user_id, en)),
     ]
     # Only the lines that carry a number worth reading.
     if took:
@@ -9647,8 +9928,7 @@ B5_COPY.update({
     "kataba": ("ك", "ك"),
     "kataba_open": ("في كلمة مفتوحة، اكتبها الأول.", "A word is already open; type it first."),
     "kataba_cooldown": ("⏳ استنى {wait} قبل كلمة جديدة.", "⏳ Wait {wait} before a new word."),
-    "kataba_start": ("⌨️ اكتب الكلمة دي زي ما هي: <b>{word}</b>\\nعندك {seconds} ثانية، والجايزة بتقل مع الوقت.",
-                     "⌨️ Type this word as it is: <b>{word}</b>\\nYou have {seconds} seconds, and the prize drops with time."),
+    "kataba_start": ("اكتب الكلمة : {word}", "Type the word : {word}"),
     "kataba_win": ("✅ صح! الكلمة <b>{word}</b> في <b>{seconds}</b> ثانية.\\nكسبت {prize} — رصيدك بقى {balance}.",
                    "✅ Right! <b>{word}</b> in <b>{seconds}</b> seconds.\\nYou earned {prize} — balance is now {balance}."),
     "kataba_wrong": ("❌ مش هي. جرّب تاني ({tries} محاولات فاضلة).",
@@ -9675,18 +9955,15 @@ def _kataba_start(message, en):
     if _kataba_round(chat_id) is not None:
         send_reply(message, _b5_text(user_id, "kataba_open", en=en))
         return
-    claimed, remaining = _b5_cooldown(chat_id, user_id, "b5kataba", KATABA_COOLDOWN)
-    if not claimed:
-        send_reply(message, _b5_text(user_id, "kataba_cooldown", en=en,
-                                     wait=_econ_duration(remaining, user_id, en)))
-        return
+    # No wait between rounds: once a round ends the member can start the next
+    # one straight away. The round's own 180 seconds and three tries are the
+    # only limits, so nothing caps how often they can play.
     word = secrets.choice(TIKKA_WORDS)
     with _KATABA_LOCK:
         _KATABA_ROUNDS[chat_id] = {"word": word, "started": time.time(),
                                    "expires": time.time() + KATABA_TTL,
                                    "user_id": user_id, "tries": KATABA_TRIES}
-    b5_card(message, _b5_text(user_id, "kataba", en=en),
-            _b5_text(user_id, "kataba_start", en=en, word=esc(word), seconds=KATABA_TTL))
+    send_reply(message, _b5_text(user_id, "kataba_start", en=en, word=esc(word)))
 
 
 def _kataba_answer(message, text_value, en):
@@ -9717,11 +9994,11 @@ def _kataba_answer(message, text_value, en):
     prize = max(5, TIKKA_BASE_PRIZE + TIKKA_SPEED_MAX - elapsed)
     balance = _econ_credit(chat_id, user_id, prize)
     log_action(chat_id, user_id, None, "ك", f"{state['word']} in {elapsed}s")
-    b5_card(message, _b5_text(user_id, "kataba", en=en),
-            [f"{'Word' if en else 'الكلمة'}: <b>{esc(state['word'])}</b>",
-             f"{'Seconds' if en else 'الثواني'}: <b>{elapsed}</b>",
-             f"{'Prize' if en else 'الجائزة'}: <b>{_econ_money(prize, user_id, en)}</b>",
-             _b5_balance_row(user_id, balance, en)])
+    send_reply(message, "\n".join([
+        ("Correct answer" if en else "اجابة صحيحة") + " : " + esc(state["word"]),
+        ("Seconds" if en else "عدد الثواني") + " : " + f"{elapsed:.2f}",
+        ("Prize" if en else "الجايزة") + " : " + _plain_money(prize, user_id, en),
+        ("Balance" if en else "رصيدك") + " : " + _plain_money(balance, user_id, en)]))
     return True
 
 
@@ -9850,10 +10127,13 @@ def b6_signature_set(message, rest, en):
         return
     raw = re.sub(r"(?i)^\s*التوقيع\s*", "", str(message.text or "")).strip()
     if not raw:
-        send_reply(message, joud_signature(chat_id))
+        current = joud_signature(chat_id)
+        send_reply(message, current or ("مفيش توقيع للمجموعة دلوقتي. اكتب: التوقيع <النص>"
+                                        if not en else
+                                        "This group has no signature. Send: التوقيع <text>"))
         return
     set_setting(chat_id, "signature", raw[:200])
-    send_reply(message, joud_signature(chat_id))
+    send_reply(message, joud_signature(chat_id) or ("اتمسح التوقيع." if not en else "Signature cleared."))
 
 
 def b6_rank_counts(message, en):
@@ -10066,7 +10346,7 @@ def b6_command(text_value):
         token = str(rest[0])
         ordered = sorted(ECONOMY_SHOP, key=lambda name: ECONOMY_SHOP[name][3])
         known = (token.isdigit() and 1 <= int(token) <= len(ordered)) or \
-            ECONOMY_ITEM_ALIASES.get(token, token) in ECONOMY_SHOP
+            _econ_item_key(token) in ECONOMY_SHOP
         if known:
             return ("sell", rest)
     return None
@@ -10165,7 +10445,7 @@ B7_COPY = {
     "castle_row_power": ("القوة ↤ ( {power} )", "Power ↤ ( {power} )"),
     "castle_attack_usage": ("اهجم بالرد على رسالة العضو: هجوم.", "Raid with a reply: هجوم."),
     "castle_attack_self": ("مش هتهجم على نفسك.", "You cannot raid yourself."),
-    "castle_attack_protected": ("مش هتهجم على عضو محمي.", "You cannot raid a protected member."),
+    "castle_attack_protected": ("مش هتهجم على حد أعلى منك.", "You cannot raid someone above you."),
     "castle_attack_cooldown": ("⏳ استنى {wait} قبل هجوم جديد.", "⏳ Wait {wait} before another raid."),
     "castle_attack_none": ("مفيش قلعة للعضو ده.", "That member has no castle."),
     "castle_attack_win": ("✅ هجومك نجح على <b>{target}</b> وخدت {gold}.",
@@ -12653,9 +12933,12 @@ def _event_name_input(message, text, en):
         row = conn.execute("SELECT id FROM group_events WHERE chat_id=? ORDER BY id DESC LIMIT 1",
                            (int(chat_id),)).fetchone()
     log_action(chat_id, user_id, None, "بدء فعالية", name[:120])
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton(
+        "🚪 دخول الفعالية" if not en else "🚪 Join the event", callback_data="evt:join"))
     send_reply(message, _b2_text(
         user_id, "event_created", en=en, name=esc(name),
-        admin=_b2_member(chat_id, user_id), count=0))
+        admin=_b2_member(chat_id, user_id), count=0), reply_markup=keyboard)
     return True
 
 
@@ -14641,8 +14924,16 @@ def _report_command(message, en):
     if count >= threshold:
         rows.append("")
         rows.append(_ctl_text(0, "report_alert_actions", en=False, account_id=target))
+    keyboard = None
+    if count >= threshold:
+        keyboard = types.InlineKeyboardMarkup()
+        keyboard.row(
+            types.InlineKeyboardButton("🔇 كتم", callback_data=f"rep:mute:{target}"),
+            types.InlineKeyboardButton("⛔ تقييد", callback_data=f"rep:restrict:{target}"),
+            types.InlineKeyboardButton("🚫 حظر", callback_data=f"rep:ban:{target}"))
     try:
-        bot.send_message(destination, ui_card(_ctl_text(0, "report_alert_title"), rows))
+        bot.send_message(destination, ui_card(_ctl_text(0, "report_alert_title"), rows),
+                         reply_markup=keyboard)
     except Exception:
         logger.debug("Could not deliver a report to %s", destination, exc_info=True)
 
@@ -16352,6 +16643,12 @@ BATCH4_COPY.update({
     "whisper_long": ("الهمسة أطول من {limit} حرف. اختصرها.", "A whisper is at most {limit} characters."),
     "whisper_self": ("مش هينفع تهمس لنفسك.", "You cannot whisper to yourself."),
     # ── كيبورد ──
+    "keyboard_add_usage": ("اكتب: اضف زر <الأمر> — مثال: اضف زر كت",
+                           "Send: اضف زر <command> — for example: اضف زر كت"),
+    "keyboard_has": ("الزر <b>{word}</b> موجود بالفعل.", "The button <b>{word}</b> is already there."),
+    "keyboard_full": ("الكيبورد وصل الحد ({maximum} زر).", "The keyboard reached its limit ({maximum})."),
+    "keyboard_no_word": ("مفيش زر بالاسم ده.", "There is no such button."),
+    "keyboard_removed": ("✅ اتمسح الزر <b>{word}</b>.", "✅ The button <b>{word}</b> was removed."),
     "keyboard_made": ("⌨️ <b>كيبورد {name} جاهز</b>\nالأزرار تحت بتكتب أوامر جود لوحدها. للمسح: مسح الكيبورد",
                       "⌨️ <b>The {name} keyboard is ready</b>\nThe buttons below write Joud's commands for you. To clear: مسح الكيبورد"),
     "keyboard_cleared": ("⌨️ الكيبورد اتشال من الشات.", "⌨️ The keyboard was removed from the chat."),
@@ -16509,11 +16806,17 @@ B4_KEYBOARD_PRESETS = {
                       "فلوسي", "اغاني", "عواصم", "امثله", "طقم", "فريقي")),
     "فلوس": ("فلوسي", ("فلوسي", "راتب", "اشتغل", "حظ", "ممتلكاتي", "متجري")),
     "ترفيه": ("ترفيه", ("كرسي اعتراف", "اعتراف", "اغاني", "امثله", "الحرف", "ايموجي")),
+    "ميرال": ("ميرال", ("حجرة ورقة مقص", "اكس اوه", "سوالفكم", "نرد", "فكك", "ك",
+                        "فلوسي", "راتب", "حظ", "متجر", "ممتلكاتي", "سوق")),
 }
 
 
 def _b4_keyboard_preset(name):
     key = _b4_norm(name or "").strip()
+    # «كيبورد ميرال» is the full preset; «ميرال» alone is the same keyboard.
+    if key in {"ميرال", "كيبورد ميرال"}:
+        label, buttons = B4_KEYBOARD_PRESETS["ميرال"]
+        return label, buttons
     for preset_key, (label, buttons) in B4_KEYBOARD_PRESETS.items():
         if _b4_norm(preset_key) == key or _b4_norm(label) == key:
             return label, buttons
@@ -16554,6 +16857,85 @@ def _b4_keyboard_build(message, rest, en):
         preserve_html=True, reply_markup=markup)
 
 
+def _b4_keyboard_buttons(chat_id, user_id):
+    with db() as conn:
+        row = conn.execute("SELECT name,buttons FROM b4_keyboards WHERE chat_id=? AND user_id=?",
+                           (int(chat_id), int(user_id))).fetchone()
+    if row is None:
+        return "", []
+    return str(row["name"]), [word for word in str(row["buttons"] or "").split("|") if word]
+
+
+def _b4_keyboard_store(message, name, buttons):
+    chat_id, user_id = int(message.chat.id), int(message.from_user.id)
+    buttons = buttons[:B4_KEYBOARD_MAX]
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO b4_keyboards(chat_id,user_id,name,buttons,updated_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(chat_id,user_id) DO UPDATE SET name=excluded.name, "
+            "buttons=excluded.buttons, updated_at=excluded.updated_at",
+            (chat_id, user_id, name[:B4_KEYBOARD_NAME_MAX], "|".join(buttons), _b2_stamp()))
+    return buttons
+
+
+def _b4_keyboard_add(message, rest, en):
+    """Add one command as a button on the member's own keyboard."""
+    chat_id, user_id = int(message.chat.id), int(message.from_user.id)
+    word = " ".join(str(part) for part in rest).strip()[:40]
+    if not word:
+        send_reply(message, _b4_text(user_id, "keyboard_add_usage", en=en))
+        return
+    name, buttons = _b4_keyboard_buttons(chat_id, user_id)
+    if word in buttons:
+        send_reply(message, _b4_text(user_id, "keyboard_has", en=en, word=esc(word)))
+        return
+    if len(buttons) >= B4_KEYBOARD_MAX:
+        send_reply(message, _b4_text(user_id, "keyboard_full", en=en, maximum=B4_KEYBOARD_MAX))
+        return
+    buttons = _b4_keyboard_store(message, name or "ميرال", buttons + [word])
+    markup = None
+    try:
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=False)
+        markup.add(*[_btn(item) for item in buttons])
+    except Exception:
+        logger.debug("Could not rebuild a reply keyboard", exc_info=True)
+    send_reply(message, ui_card(_b4_text(user_id, "keyboard_made", en=en,
+                                         name=esc(name or "ميرال")),
+                                [_b4_text(user_id, "keyboard_footer", en=en, count=len(buttons))],
+                                " · ".join(esc(item) for item in buttons)),
+                preserve_html=True, reply_markup=markup)
+
+
+def _b4_keyboard_remove(message, rest, en):
+    chat_id, user_id = int(message.chat.id), int(message.from_user.id)
+    word = " ".join(str(part) for part in rest).strip()
+    name, buttons = _b4_keyboard_buttons(chat_id, user_id)
+    if not buttons:
+        send_reply(message, _b4_text(user_id, "keyboard_none", en=en))
+        return
+    if word:
+        if word not in buttons:
+            send_reply(message, _b4_text(user_id, "keyboard_no_word", en=en, word=esc(word)))
+            return
+        buttons = [item for item in buttons if item != word]
+    else:
+        buttons = buttons[:-1]
+    if buttons:
+        _b4_keyboard_store(message, name, buttons)
+    else:
+        with db() as conn:
+            conn.execute("DELETE FROM b4_keyboards WHERE chat_id=? AND user_id=?",
+                         (chat_id, user_id))
+    markup = None
+    if not buttons:
+        try:
+            markup = types.ReplyKeyboardRemove()
+        except Exception:
+            markup = None
+    send_reply(message, _b4_text(user_id, "keyboard_removed", en=en, word=esc(word or "—")),
+                reply_markup=markup)
+
+
 def _b4_keyboard_clear(message, en):
     chat_id, user_id = int(message.chat.id), int(message.from_user.id)
     with db() as conn:
@@ -16578,8 +16960,8 @@ BATCH4_COPY.update({
     "shop_empty": ("🛍️ متجرك فاضي. اكتب: حجز 1 <اسم الحاجة> وكل حاجة بـ {price}",
                    "🛍️ Your shop is empty. Type: حجز 1 <item> and every item costs {price}"),
     "shop_empty_other": ("🛍️ متجر {name} فاضي.", "🛍️ {name}'s shop is empty."),
-    "shop_row": ("{index}. <b>{item}</b> × {count} — {each} للواحدة",
-                 "{index}. <b>{item}</b> × {count} — {each} each"),
+    "shop_row": ("<b>{item}</b> : ×{count} · {each} للواحدة",
+                 "<b>{item}</b> : ×{count} · {each} each"),
     "shop_state": ("🛍️ البيع: <b>{state}</b> · الأصناف: <b>{count}/{limit}</b>",
                    "🛍️ Sale: <b>{state}</b> · Items: <b>{count}/{limit}</b>"),
     "shop_value": ("💰 قيمة المتجر: <b>{value}</b>", "💰 Shop value: <b>{value}</b>"),
@@ -17210,6 +17592,14 @@ def _batch4_command(text_value):
         return ("whisper", raw[1:])
     if normalized in _B4_KEYBOARD_CLEAR:
         return ("keyboard_clear", [])
+    if head in {"اضف", "أضف"} and rest[:1] == ["زر"]:
+        return ("keyboard_add", rest[1:])
+    if head in {"امسح", "احذف"} and rest[:1] == ["زر"]:
+        return ("keyboard_remove", rest[1:])
+    if head in {"اضف", "أضف"} and rest[:1] == ["زر"]:
+        return ("keyboard_add", rest[1:])
+    if head in {"امسح", "احذف"} and rest[:1] == ["زر"]:
+        return ("keyboard_remove", rest[1:])
     if head == "كيبورد":
         return ("keyboard", rest)
     if normalized in _B4_SHOP_MINE:
@@ -17223,6 +17613,8 @@ def _batch4_command(text_value):
     if head == "حجز":
         return ("shop_reserve", raw[1:])
     if head in {"بيع", "بعت"}:
+        if raw[1:2] in (["ممت"], ["كل"], ["الكل"]):
+            return None      # «بيع ممت» sells every property: the money parser owns it
         return ("shop_sell", raw[1:])
     if head == "زرف" and rest[:1] == ["اغراضه"]:
         return ("shop_steal", [])
@@ -17339,6 +17731,10 @@ def _b4_run(message, action, rest, en):
         _b4_whisper(message, rest, en)
     elif action == "keyboard":
         _b4_keyboard_build(message, rest, en)
+    elif action == "keyboard_add":
+        _b4_keyboard_add(message, rest, en)
+    elif action == "keyboard_remove":
+        _b4_keyboard_remove(message, rest, en)
     elif action == "keyboard_clear":
         _b4_keyboard_clear(message, en)
     elif action == "shop_mine":
@@ -19068,7 +19464,7 @@ def assign_role(message):
         send_reply(message, "لا يمكنك تغيير رتبتك بنفسك.")
         return
     if target_is_protected(message.chat.id, target_id, message.from_user.id):
-        send_reply(message, "صانع جود محمي؛ لا يمكن تغيير رتبته.")
+        send_reply(message, "ما ينفع تغيّر رتبة صانع جود.")
         return
     current_target_role = get_role(message.chat.id, target_id)
     if role_rank(current_target_role) >= role_rank(actor_role):
@@ -19140,7 +19536,7 @@ def reset_role(message):
         send_reply(message, "لا يمكنك إزالة رتبتك بنفسك.")
         return
     if target_is_protected(message.chat.id, target_id, message.from_user.id):
-        send_reply(message, "صانع جود محمي؛ لا يمكن تغيير رتبته.")
+        send_reply(message, "ما ينفع تغيّر رتبة صانع جود.")
         return
     current = get_role(message.chat.id, target_id)
     if role_rank(current) >= role_rank(actor_role):
@@ -19983,7 +20379,7 @@ def _queue_natural_admin_action(message, action_info, target_override=None):
         send_reply(message, "لا يمكن تنفيذ هذا الإجراء على نفسك. رد على رسالة العضو المقصود.")
         return True
     if target_is_protected(message.chat.id, target, message.from_user.id):
-        send_reply(message, "لا يمكن تنفيذ هذا الإجراء على عضو محمي أو مشرف أعلى منك.")
+        send_reply(message, "العضو ده أعلى منك، ما ينفع تنفّذ عليه.")
         return True
     if action == "setrole" and role is None:
         send_reply(message, "حدد الرتبة المطلوبة بوضوح.")
@@ -21478,7 +21874,7 @@ def is_project_owner_target(chat_id, user_id, member=None):
 
 def guard_project_owner_target(chat_id, user_id, member=None):
     if is_project_owner_target(chat_id, user_id, member=member):
-        raise RuntimeError("صانع جود محمي؛ لا يمكن تنفيذ أي إجراء إداري عليه بواسطة البوت.")
+        raise RuntimeError("ما ينفع تنفّذ إجراء إداري على صانع جود.")
 
 
 def message_authorship_state(chat_id, message_id, message_obj=None):
@@ -21680,7 +22076,7 @@ DOWNLOAD_REMOVED_EN = "🚫 The download service was removed from the bot."
 DOWNLOAD_MAX_CONCURRENT = _bounded_int_env("ARAKEL_DOWNLOAD_MAX_CONCURRENT", 3, 1, 8)
 DOWNLOAD_DAILY_LIMIT = _bounded_int_env("ARAKEL_DOWNLOAD_DAILY_LIMIT", 10, 1, 500)
 DOWNLOAD_QUOTA_WINDOW_SECONDS = 24 * 3600
-SERVICES_BOT_NAME_AR = "Joud | خدمات أخلاقية"
+SERVICES_BOT_NAME_AR = "جود | خدمات أخلاقية"
 SERVICES_BOT_NAME_EN = "Joud | Ethical Services"
 
 
@@ -27663,21 +28059,23 @@ def protect_group_messages(message):
 
 UI_RULE = "────────────────"
 
-# The owner's signature. One string, changeable with «التوقيع <النص>»; the credit
-# stays empty until he sends a handle, so nothing is invented here.
-JOUD_SIGNATURE = '𝒃𝒆 𝒕𝒉𝒆 𝒓𝒆𝒂𝒔𝒐𝒏 𝒔𝒐𝒎𝒆𝒐𝒏𝒆 𝒔𝒎𝒊𝒍𝒆𝒔 ♡'
+# The English signature is gone: no message carries it any more. A group owner
+# can still set a line of their own with «التوقيع <النص>», and nothing is
+# printed until they do.
+JOUD_SIGNATURE = ""
 JOUD_SIGNATURE_CREDIT = ""
 
 
 def joud_signature(chat_id):
-    """The signature line, with the credit only when the owner set one."""
+    """The group's own signature line, empty unless its owner set one."""
     try:
         text_value = str(setting(chat_id, "signature", "") or "").strip()
     except Exception:
         text_value = ""
-    line = text_value or JOUD_SIGNATURE
+    if not text_value:
+        return ""
     credit = JOUD_SIGNATURE_CREDIT.strip()
-    return f"{line} · {credit}" if credit else line
+    return f"{text_value} · {credit}" if credit else text_value
 
 
 PROTECTION_SWITCHES = (
@@ -27709,33 +28107,49 @@ def ui_state(user_id, active):
     return "مفعّل" if active else "متوقف"
 
 
-CARD_FIELD_MARK = "↤"
+CARD_FIELD_MARK = ":"
 
 
 CARD_FIELD_PREFIX = "◈"
 
 
-def card_field(row):
-    """One field as "◈ label ↤ ( value )", the same on every card.
+def _plain_card_line(text):
+    """A card line is plain text: no bold tags, no emoji, no stray spaces."""
+    text = str(text).replace("<b>", "").replace("</b>", "")
+    text = text.replace("<i>", "").replace("</i>", "")
+    text = _EMOJI_ANY_RE.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.rstrip()
 
-    Both the old "label: value" rows and the newer "label ↤ value" rows land in
-    the same shape; a sentence, a list entry or a result line is left untouched.
+
+def card_field(row):
+    """One card line as «label ↤ value», the shape every card uses.
+
+    Both "label: value" rows and "label ↤ value" rows land in the same shape.
+    Parentheses belong to the card's first line only, so a value that arrives
+    wrapped in them is unwrapped here. A sentence, a result line or a row with
+    no label is left exactly as it came.
     """
     text = str(row)
     if "\n" in text:
-        return text
-    # A list entry, a bullet or a numbered row is content, not a field.
-    if text.lstrip()[:2] in {"• ", "◈ ", "– ", "- ", "· "} or re.match(r"^\s*\d+\.\s", text):
+        return "\n".join(card_field(line) if line.strip() else line for line in text.split("\n"))
+    # An old bullet or a numbered row is content: the mark is dropped, not kept.
+    stripped = text.lstrip()
+    if stripped[:2] == "◈ ":
+        text = stripped[2:].strip()
+    elif re.match(r"^\d+\.\s", stripped):
         return text
     match = re.match(r"^([^:<>]{1,40}?)\s*:\s*(.+)$", text) or \
         re.match(r"^([^↤<>]{1,40}?)\s*↤\s*(.+)$", text)
     if not match:
-        return text
-    label = match.group(1).strip()
+        return _plain_card_line(text)
+    label = match.group(1).strip().strip("()").strip()
     value = match.group(2).strip()
+    if value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
     if not label or not value or not re.search(r"[\w\u0600-\u06FF]", label):
-        return text
-    return f"{CARD_FIELD_PREFIX} {label} {CARD_FIELD_MARK} ( {value} )"
+        return _plain_card_line(text)
+    return _plain_card_line(f"{label} {CARD_FIELD_MARK} {value}")
 
 
 CARD_TITLE_OPEN = "❖"
@@ -27782,21 +28196,35 @@ def style_for(user_id, text):
 
 
 def card_title(title):
-    """«❖ title ❖» with no emoji inside it, the same on every card."""
-    text_value = EMOJI_ONLY.sub(" ", str(title or "")).strip()
-    text_value = re.sub(r"\s{2,}", " ", text_value).strip(" ❖")
-    return f"{CARD_TITLE_OPEN} {text_value} {CARD_TITLE_OPEN}"
+    """The card's headline: its words, with no marks, no bullets and no emoji.
+
+    The title text always survives: an emoji is dropped only when real text is
+    left behind, so a title that arrives wrapped in ❖ marks, or that is only an
+    emoji, still prints its words and never an empty pair of marks.
+    """
+    original = re.sub(r"\s{2,}", " ", str(title or "")).strip()
+    original = original.strip("❖◈↤•·-–").strip()
+    stripped = re.sub(r"\s{2,}", " ", EMOJI_ONLY.sub(" ", original)).strip()
+    stripped = stripped.strip("❖◈↤•·-–").strip()
+    text_value = stripped if re.search(r"[\w\u0600-\u06FF]", stripped) else original
+    if not re.search(r"[\w\u0600-\u06FF]", text_value):
+        return ""
+    return text_value
 
 
 def ui_card(title, rows=None, footer=None):
-    """Compose a card: the locked title, a blank line, one field per line.
+    """Compose a card in the owner's standard shape, on every card.
 
-    No divider, no repeated lines, no timestamp: the shape is the same everywhere.
+    One short first line that says what happened, then one «التسمية : القيمة»
+    per line. No bot name, no ❖ marks, no bullets, no parentheses, no divider,
+    no timestamp, no zero line and no dash line.
     """
-    lines = [f"<b>{card_title(title)}</b>", ""]
+    heading = card_title(title)
+    lines = [heading] if heading else []
     lines.extend(card_field(row) for row in (rows or []) if row)
     if footer:
-        lines.extend(("", str(footer)))
+        hint = card_field(str(footer))
+        lines.append(hint if "\n" not in hint else str(footer))
     return "\n".join(lines)
 
 
@@ -27891,12 +28319,36 @@ def sentinel_admin_text(chat_id, user_id):
 def sentinel_admin_markup(user_id):
     en = user_language(user_id) == "en"
     kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.row(_btn("Members and warnings" if en else "الأعضاء والإنذارات", callback_data="sentinel:members"),
-           _btn("Notes" if en else "الملاحظات", callback_data="sentinel:notes"))
-    kb.row(_btn("Activity log" if en else "سجل العمليات", callback_data="sentinel:logs"),
-           _btn("Statistics" if en else "الإحصائيات", callback_data="sentinel:stats"))
-    kb.row(_btn("Roles" if en else "الرتب", callback_data="sentinel:roles"),
-           _btn("All commands" if en else "كل الأوامر", callback_data="sentinel:commands"))
+    # One button for the three member sections: the card behind it opens the
+    # short menu, so the panel never shows three entries that look alike.
+    kb.add(_btn("Members, roles and warnings" if en else "الأعضاء والرتب والإنذارات",
+                callback_data="sentinel:people", style=BTN_STYLE_PRIMARY))
+    kb.row(_btn("Notes" if en else "الملاحظات", callback_data="sentinel:notes",
+                style=BTN_STYLE_PRIMARY),
+           _btn("Activity log" if en else "سجل العمليات", callback_data="sentinel:logs",
+                style=BTN_STYLE_PRIMARY))
+    kb.row(_btn("Statistics" if en else "الإحصائيات", callback_data="sentinel:stats",
+                style=BTN_STYLE_PRIMARY),
+           _btn("All commands" if en else "كل الأوامر", callback_data="sentinel:commands",
+                style=BTN_STYLE_PRIMARY))
+    kb.add(ui_back_button(user_id))
+    return kb
+
+
+def sentinel_people_text(chat_id, user_id):
+    en = user_language(user_id) == "en"
+    warned = len(sentinel_warned_members(chat_id))
+    rows = [("Members" if en else "الأعضاء") + " : <b>" + str(len(sentinel_recent_members(chat_id))) + "</b>",
+            ("Members with warnings" if en else "أعضاء عليهم إنذارات") + " : <b>" + str(warned) + "</b>"]
+    return ui_card("Members and roles" if en else "الأعضاء والرتب", rows)
+
+
+def sentinel_people_markup(user_id):
+    en = user_language(user_id) == "en"
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(_btn("Members" if en else "الأعضاء", callback_data="sentinel:members"))
+    kb.add(_btn("Warnings" if en else "الإنذارات", callback_data="sentinel:warnings"))
+    kb.add(_btn("Roles" if en else "الرتب", callback_data="sentinel:roles"))
     kb.add(ui_back_button(user_id))
     return kb
 
@@ -27914,6 +28366,28 @@ def sentinel_members_text(chat_id, user_id):
     footer = ("Tap a name to open the member card, then act with buttons."
               if en else "اضغط على أي اسم لفتح بطاقة العضو وإدارة الإنذارات والكتم والحظر من الأزرار.")
     return ui_card("Members and warnings" if en else "👤 الأعضاء والإنذارات", rows, footer)
+
+
+def sentinel_warnings_text(chat_id, user_id):
+    en = user_language(user_id) == "en"
+    limit = warning_limit(chat_id)
+    warned = sentinel_warned_members(chat_id)
+    rows = []
+    for row in warned:
+        rows.append(f"{esc(ui_member_name(chat_id, row['user_id']))} : <b>{row['count']}/{limit}</b>")
+    if not rows:
+        rows.append("No member has warnings right now." if en else "لا يوجد عضو عليه إنذارات الآن.")
+    return ui_card("Warnings" if en else "الإنذارات", rows)
+
+
+def sentinel_warnings_markup(chat_id, user_id):
+    en = user_language(user_id) == "en"
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for row in sentinel_warned_members(chat_id):
+        kb.add(_btn(ui_member_label(chat_id, int(row["user_id"]), f"{row['count']}/{warning_limit(chat_id)}"),
+                    callback_data=f"sentinel:member:{int(row['user_id'])}"))
+    kb.add(ui_back_button(user_id, "sentinel:people", "⬅️ الأعضاء والرتب" if not en else "⬅️ Members and roles"))
+    return kb
 
 
 def sentinel_members_markup(chat_id, user_id):
@@ -27966,10 +28440,10 @@ def sentinel_member_text(chat_id, user_id, target_id):
             f"Telegram status: <b>{esc(status_label)}</b>",
         ]
         if protected:
-            rows.append("Protected: the group owner, a backup owner, a Telegram administrator, "
+            rows.append("Standing : the group owner, a backup owner, a Telegram administrator, "
                         "the project owner, or your equal or higher rank.")
             return ui_card("Member card", rows,
-                           "No action is offered for a protected member, and every action is refused.")
+                           "No action can be applied to this member.")
         return ui_card("Member card", rows,
                        "Warn and mute apply immediately. Kick and ban from these buttons ask first; "
                        "a typed command in the group runs at once.")
@@ -27981,10 +28455,10 @@ def sentinel_member_text(chat_id, user_id, target_id):
         f"الحالة في تيليجرام: <b>{esc(status_label)}</b>",
     ]
     if protected:
-        rows.append("محمي: مالك المجموعة، أو مالك احتياطي، أو مشرف تيليجرام، أو صاحب المشروع، "
+        rows.append("مكانته : مالك المجموعة، أو مالك احتياطي، أو مشرف تيليجرام، أو صاحب المشروع، "
                     "أو رتبة مساوية أو أعلى منك.")
         return ui_card("بطاقة العضو", rows,
-                       "لا يوجد أي إجراء على عضو محمي، وأي إجراء عليه بيترفض.")
+                       "ما ينفع تنفّذ أي إجراء على العضو ده.")
     return ui_card("بطاقة العضو", rows,
                    "الإنذار والكتم فوريان. الطرد والحظر من الأزرار دي بيطلبوا تأكيد، "
                    "والأوامر المكتوبة في المجموعة بتنفّذ على طول.")
@@ -28034,8 +28508,11 @@ def sentinel_member_confirm_text(chat_id, user_id, action, target_id):
 def sentinel_member_confirm_markup(user_id, action, target_id):
     en = user_language(user_id) == "en"
     kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.row(_btn("Confirm" if en else "تأكيد", callback_data=f"sentinel:mact:{action}:{target_id}"),
-           _btn("Cancel" if en else "إلغاء", callback_data=f"sentinel:member:{target_id}"))
+    # A confirmation is green and cancelling is a plain navigation button.
+    kb.row(_btn("Confirm" if en else "تأكيد", callback_data=f"sentinel:mact:{action}:{target_id}",
+                style=BTN_STYLE_SUCCESS),
+           _btn("Cancel" if en else "إلغاء", callback_data=f"sentinel:member:{target_id}",
+                style=BTN_STYLE_PRIMARY))
     return kb
 
 
@@ -28050,12 +28527,13 @@ def sentinel_member_action(chat_id, actor_id, target_id, action):
         return False, ("This action needs an administrator." if en else "هذا الإجراء مخصص للإدارة.")
     if int(target_id) == int(actor_id):
         return False, ("You cannot apply this to yourself." if en else "لا يمكنك تنفيذ هذا الإجراء على نفسك.")
+    if target_is_the_bot(target_id):
+        return False, BOT_JOKE_LINE
+    if target_is_owner_target(chat_id, target_id):
+        return False, OWNER_JOKE_LINE
     if target_is_protected(chat_id, target_id, actor_id):
-        return False, ("This member is protected (the group owner, a backup owner, a Telegram "
-                       "administrator, the project owner, or an equal or higher rank), so no action "
-                       "is applied." if en else
-                       "هذا العضو محمي (مالك المجموعة، أو مالك احتياطي، أو مشرف تيليجرام، أو صاحب "
-                       "المشروع، أو رتبة مساوية أو أعلى)، فلم يُنفَّذ أي إجراء.")
+        return False, ("That member is above you, so no action is applied." if en else
+                       "العضو ده أعلى منك، ما ينفع تنفّذ عليه.")
     try:
         if action == "warn":
             count = change_warnings(chat_id, target_id, 1)
@@ -28283,11 +28761,8 @@ def sentinel_apply_role(chat_id, actor_id, target_id, role):
     if int(target_id) == int(actor_id):
         return False, ("You cannot change your own role." if en else "لا يمكنك تغيير رتبتك بنفسك.")
     if target_is_protected(chat_id, target_id, actor_id):
-        return False, ("This member is protected (the group owner, a backup owner, a Telegram "
-                       "administrator, the project owner, or an equal or higher rank), so no action "
-                       "is applied." if en else
-                       "هذا العضو محمي (مالك المجموعة، أو مالك احتياطي، أو مشرف تيليجرام، أو صاحب "
-                       "المشروع، أو رتبة مساوية أو أعلى)، فلم يُنفَّذ أي إجراء.")
+        return False, ("That member is above you, so no action is applied." if en else
+                       "العضو ده أعلى منك، ما ينفع تنفّذ عليه.")
     current = get_role(chat_id, target_id)
     if role_rank(current) >= role_rank(actor_role):
         return False, ("You cannot change the role of someone at or above your rank."
@@ -28612,12 +29087,16 @@ def ui(user_id,key):
 
 def sentinel_home_markup(user_id, chat_id=None):
     kb = types.InlineKeyboardMarkup(row_width=2)
+    # The /start menu: the group in blue, protection in green, administration
+    # in red, and everything that only navigates in blue.
+    styles = {"security": BTN_STYLE_SUCCESS, "community": BTN_STYLE_PRIMARY,
+              "rules": BTN_STYLE_PRIMARY, "admin": BTN_STYLE_DANGER}
     for left, right in (("security", "community"), ("rules", "admin")):
-        kb.row(_btn(ui(user_id, left), callback_data="sentinel:" + left),
-               _btn(ui(user_id, right), callback_data="sentinel:" + right))
-    kb.row(_btn(ui(user_id, "guide"), callback_data="help:center"),
-           _btn(ui(user_id, "about"), callback_data="sentinel:about"))
-    kb.add(_btn(ui(user_id, "language"), callback_data="sentinel:language"))
+        kb.row(_btn(ui(user_id, left), callback_data="sentinel:" + left, style=styles[left]),
+               _btn(ui(user_id, right), callback_data="sentinel:" + right, style=styles[right]))
+    kb.row(_btn(ui(user_id, "guide"), callback_data="help:center", style=BTN_STYLE_PRIMARY),
+           _btn(ui(user_id, "about"), callback_data="sentinel:about", style=BTN_STYLE_PRIMARY))
+    kb.add(_btn(ui(user_id, "language"), callback_data="sentinel:language", style=BTN_STYLE_PRIMARY))
     try:
         username = get_bot_identity().username
         if username:
@@ -29236,6 +29715,12 @@ def _sentinel_callback_impl(call):
             markup = sentinel_section_markup(chat_id, page, actor_id)
     elif page == "admin":
         text_value, markup = sentinel_admin_text(chat_id, actor_id), sentinel_admin_markup(actor_id)
+    elif page == "people":
+        text_value = sentinel_people_text(chat_id, actor_id)
+        markup = sentinel_people_markup(actor_id)
+    elif page == "warnings":
+        text_value = sentinel_warnings_text(chat_id, actor_id)
+        markup = sentinel_warnings_markup(chat_id, actor_id)
     elif page == "members":
         text_value, markup = sentinel_members_text(chat_id, actor_id), sentinel_members_markup(chat_id, actor_id)
     elif page == "member" and len(data) == 3:
@@ -29379,6 +29864,53 @@ def _sentinel_callback_impl(call):
 # ═════════════════════════════════════════════════════════════════════════════
 # GROUP CONTROL PANEL · the button dashboard (sentinel: callbacks)
 # ═════════════════════════════════════════════════════════════════════════════
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("rep:")))
+def _report_action_button(call):
+    """The report alert's three buttons run the same path as the typed commands."""
+    try:
+        parts = str(call.data or "").split(":")
+        if len(parts) != 3:
+            return
+        action, target = parts[1], int(parts[2])
+        if action not in {"mute", "restrict", "ban"}:
+            return
+        chat_id = call.message.chat.id
+        actor = int(call.from_user.id)
+        if not actor_is_moderator(chat_id, actor):
+            bot.answer_callback_query(call.id, "الأمر ده للمشرفين." if
+                                      user_language(actor) != "en" else "This is for administrators.",
+                                      show_alert=True)
+            return
+        if is_project_owner_target(chat_id, target):
+            bot.answer_callback_query(call.id, "على هونك، هذا مطوّر جود 😏" if
+                                      user_language(actor) != "en" else "That is the developer.",
+                                      show_alert=True)
+            return
+        perform_kick(chat_id, target) if action == "ban" else (
+            bot.restrict_chat_member(chat_id, target, types.ChatPermissions(),
+                                     until_date=datetime.now(timezone.utc) + timedelta(hours=24))
+            if action == "mute" else
+            bot.restrict_chat_member(chat_id, target, types.ChatPermissions(
+                can_send_messages=False), until_date=datetime.now(timezone.utc) + timedelta(days=30)))
+        log_action(chat_id, actor, target, {"mute": "كتم", "restrict": "تقييد",
+                                            "ban": "حظر"}[action], "من زر البلاغ")
+        bot.answer_callback_query(call.id, "✅ تم" if user_language(actor) != "en" else "✅ Done")
+    except Exception:
+        logger.debug("Could not answer a report action button", exc_info=True)
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("evt:join")))
+def _event_join_button(call):
+    """The event card's join button runs the same path as the typed word."""
+    try:
+        message = call.message
+        message.from_user = call.from_user
+        _event_join(message, user_language(call.from_user.id) == "en")
+        bot.answer_callback_query(call.id)
+    except Exception:
+        logger.debug("Could not answer the event join button", exc_info=True)
+
+
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("sentinel:")))
 def sentinel_callback(call):
     try:
